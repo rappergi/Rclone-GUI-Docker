@@ -19,7 +19,7 @@
       </div>
       <form id="loginForm" class="form-group" style="gap: 12px;">
         <label for="loginPassword">Mật khẩu quản trị</label>
-        <input type="password" id="loginPassword" placeholder="Nhập mật khẩu trong .env..." required autofocus />
+        <input type="password" id="loginPassword" placeholder="Nhập mật khẩu trong config.env..." required autofocus />
         <button type="submit" class="btn btn-primary" style="width: 100%; padding: 10px;">Đăng nhập</button>
       </form>
     </div>
@@ -74,7 +74,8 @@
             <p>Giám sát truyền tải thời gian thực và hạn mức xoay vòng Service Account 24h</p>
           </div>
           <div class="btn-row">
-            <button class="btn btn-primary" onclick="openJobModal()">+ Tạo tác vụ đồng bộ</button>
+            <button class="btn" onclick="openJobModal(null, 'drive_to_drive')">☁️⇄☁️ Clone Shared Drive</button>
+            <button class="btn btn-primary" onclick="openJobModal(null, 'local_to_drive')">+ Đồng bộ Pi → Drive</button>
           </div>
         </div>
 
@@ -123,10 +124,13 @@
       <section id="tab-jobs" class="tab-panel">
         <div class="page-header">
           <div>
-            <h2>Tác vụ Đồng bộ &amp; Lập lịch Cron</h2>
-            <p>Cấu hình đồng bộ thư mục từ Raspberry Pi lên Google Drive Bộ nhớ dùng chung</p>
+            <h2>Tác vụ Đồng bộ &amp; Server-Side Clone</h2>
+            <p>Đồng bộ từ Raspberry Pi lên Shared Drive hoặc Clone trực tiếp giữa 2 Shared Drive không tốn băng thông Pi</p>
           </div>
-          <button class="btn btn-primary" onclick="openJobModal()">+ Thêm tác vụ mới</button>
+          <div class="btn-row">
+            <button class="btn" onclick="openJobModal(null, 'drive_to_drive')">☁️⇄☁️ Clone Shared Drive</button>
+            <button class="btn btn-primary" onclick="openJobModal(null, 'local_to_drive')">+ Đồng bộ Pi → Drive</button>
+          </div>
         </div>
 
         <div class="card">
@@ -154,7 +158,7 @@
           </div>
           <div class="form-grid" style="align-items: end;">
             <div class="form-group">
-              <label>Thư mục nguồn trong /host_sa (Cấu hình qua PI_SA_PATH trong .env)</label>
+              <label>Thư mục nguồn trong /host_sa (Cấu hình qua PI_SA_PATH trong config.env)</label>
               <select id="hostSaSubdirSelect">
                 <option value="">/host_sa (Thư mục gốc)</option>
               </select>
@@ -242,18 +246,24 @@
 
         <div class="card">
           <div class="card-header">
-            <div class="card-title">⚙️ Cấu hình Xoay vòng SA &amp; Telegram Bot</div>
+            <div class="card-title">⚙️ Cấu hình Xoay vòng SA, Phiên đăng nhập &amp; Telegram Bot</div>
           </div>
           <form id="settingsForm" class="form-grid">
             <div class="form-group">
               <label>Ngưỡng chủ động đổi SA mỗi 24h (GB)</label>
               <input type="number" id="setSaLimitGb" min="1" max="750" step="1" />
-              <span class="hint">Google khóa upload ở 750GB/ngày/SA. Khuyên đặt 720 GB để xoay vòng mượt mà.</span>
+              <span class="hint">Google khóa upload/clone ở 750GB/ngày/SA. Khuyên đặt 720 GB để xoay vòng mượt mà.</span>
             </div>
             <div class="form-group">
               <label>Thời gian nghỉ Cooldown khi chạm trần (Giờ)</label>
               <input type="number" id="setSaCooldownHours" min="1" max="72" step="1" />
               <span class="hint">Mặc định 24 giờ theo chu kỳ hồi quota của Google Drive.</span>
+            </div>
+
+            <div class="form-group full">
+              <label>Thời gian tự động hết hạn phiên đăng nhập Web (Phút)</label>
+              <input type="number" id="setSessionTimeout" min="1" max="43200" step="1" style="max-width: 280px;" />
+              <span class="hint">Sau khoảng thời gian này kể từ lúc đăng nhập, hệ thống tự động đăng xuất và yêu cầu đăng nhập lại (Mặc định: 30 phút).</span>
             </div>
 
             <div class="form-group full" style="margin-top: 6px;">
@@ -309,13 +319,23 @@
       </div>
       <form id="jobForm" class="form-grid">
         <input type="hidden" id="jobId" />
+        <input type="hidden" id="jobSourceIsFile" value="0" />
 
         <div class="form-group full">
-          <label>Tên tác vụ</label>
-          <input type="text" id="jobName" placeholder="VD: Đồng bộ dữ liệu ổ cứng ngoài lên Google Drive" required />
+          <label>Loại tác vụ</label>
+          <select id="jobType" onchange="toggleJobTypeFields()">
+            <option value="local_to_drive">🖥️ Đồng bộ từ Raspberry Pi (/data) → ☁️ Google Shared Drive</option>
+            <option value="drive_to_drive">☁️⇄☁️ Clone từ Shared Drive này → Shared Drive khác (Server-Side Copy)</option>
+          </select>
         </div>
 
         <div class="form-group full">
+          <label>Tên tác vụ</label>
+          <input type="text" id="jobName" placeholder="VD: Đồng bộ dữ liệu hoặc Clone Shared Drive" required />
+        </div>
+
+        <!-- NGUỒN TỪ RASPBERRY PI -->
+        <div class="form-group full" id="localSourceGroup">
           <label>Nguồn dữ liệu trên Raspberry Pi (Thư mục hoặc File đơn lẻ trong /data)</label>
           <div class="input-with-btn">
             <input type="text" id="jobSourcePath" placeholder="Để trống = toàn bộ /data, hoặc chọn thư mục / file lẻ..." />
@@ -323,8 +343,29 @@
           </div>
         </div>
 
+        <!-- NGUỒN TỪ SHARED DRIVE (SERVER-SIDE CLONE) -->
+        <div id="driveSourceGroup" class="form-grid full" style="grid-column: 1 / -1; display: none;">
+          <div class="form-group full" style="background: rgba(16, 185, 129, 0.1); border: 1px solid rgba(16, 185, 129, 0.3); border-radius: 8px; padding: 10px 12px; font-size: 12.5px; color: #6ee7b7;">
+            ⚡ <strong>Server-Side Clone (Site-by-Site):</strong> Dữ liệu được nhân bản trực tiếp giữa các máy chủ Google (không tải về Pi, không tốn băng thông mạng nhà bạn) và vẫn tự động xoay vòng Service Account khi chạm 720GB/ngày. Lưu ý: SA cần có quyền đọc ở Drive nguồn và quyền ghi ở Drive đích.
+          </div>
+          <div class="form-group">
+            <label>Bộ nhớ dùng chung NGUỒN (Source Shared Drive)</label>
+            <div class="input-with-btn">
+              <select id="jobSrcSharedDrive"></select>
+              <button type="button" class="btn" title="Quét từ Google Drive" onclick="scanSharedDrives(true)">🔍</button>
+            </div>
+          </div>
+          <div class="form-group">
+            <label>Thư mục hoặc File nguồn trên Shared Drive</label>
+            <div class="input-with-btn">
+              <input type="text" id="jobRemoteSourcePath" placeholder="Để trống = toàn bộ Drive nguồn, hoặc duyệt chọn..." oninput="document.getElementById('jobSourceIsFile').value='0'" />
+              <button type="button" class="btn" onclick="openFolderPicker('remote_src')">☁️ Chọn Nguồn</button>
+            </div>
+          </div>
+        </div>
+
         <div class="form-group">
-          <label>Bộ nhớ dùng chung đích (Shared Drive)</label>
+          <label>Bộ nhớ dùng chung ĐÍCH (Dest Shared Drive)</label>
           <div class="input-with-btn">
             <select id="jobSharedDrive" required></select>
             <button type="button" class="btn" title="Quét từ Google Drive" onclick="scanSharedDrives(true)">🔍</button>
@@ -335,7 +376,7 @@
           <label>Thư mục đích trên Shared Drive</label>
           <div class="input-with-btn">
             <input type="text" id="jobDestPath" placeholder="VD: Pi4-Backups/Media (để trống = gốc)" />
-            <button type="button" class="btn" onclick="openFolderPicker('remote')">☁️ Duyệt</button>
+            <button type="button" class="btn" onclick="openFolderPicker('remote_dst')">☁️ Chọn Đích</button>
           </div>
         </div>
 
@@ -365,7 +406,7 @@
           <input type="text" id="jobCronExpr" placeholder="VD: 15 3 * * *" />
         </div>
 
-        <div class="form-group">
+        <div class="form-group" id="bwlimitGroup">
           <label>Giới hạn băng thông (--bwlimit)</label>
           <input type="text" id="jobBwlimit" placeholder="VD: 15M hoặc 08:00,5M 23:00,off" />
           <span class="hint">Để trống nếu muốn dùng tối đa tốc độ mạng.</span>

@@ -12,13 +12,14 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from app.auth import (
+    COOKIE_MAX_AGE_SECONDS,
     COOKIE_NAME,
-    SESSION_TTL_SECONDS,
     create_session_token,
+    get_session_timeout_minutes,
+    inspect_session_token,
     is_auth_enabled,
     require_auth,
     verify_password,
-    verify_session_token,
 )
 from app.config import DATA_DIR, SA_DIR, TZ, ensure_directories
 from app.database import (
@@ -113,7 +114,11 @@ class RemoteMkdirRequest(BaseModel):
 
 class SyncJobPayload(BaseModel):
     name: str = Field(..., min_length=1, max_length=120)
+    job_type: str = "local_to_drive"
+    src_shared_drive_id: str = ""
+    src_shared_drive_name: str = ""
     source_path: str = ""
+    source_is_file: bool = False
     shared_drive_id: str = Field(..., min_length=3)
     shared_drive_name: str = ""
     dest_path: str = ""
@@ -133,6 +138,7 @@ class RunJobRequest(BaseModel):
 class SettingsPayload(BaseModel):
     sa_daily_limit_gb: float = Field(default=720.0, ge=1.0, le=750.0)
     sa_cooldown_hours: float = Field(default=24.0, ge=1.0, le=72.0)
+    session_timeout_minutes: int = Field(default=30, ge=1, le=43200)
     telegram_enabled: bool = False
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
@@ -163,9 +169,13 @@ async def health_check():
 async def auth_status(request: Request):
     enabled = is_auth_enabled()
     token = request.cookies.get(COOKIE_NAME)
+    info = inspect_session_token(token)
     return {
         "auth_enabled": enabled,
-        "authenticated": True if not enabled else verify_session_token(token),
+        "authenticated": True if not enabled else info["valid"],
+        "timeout_minutes": info["timeout_minutes"],
+        "remaining_seconds": info["remaining_seconds"],
+        "expires_at": info["expires_at"],
     }
 
 
@@ -177,11 +187,17 @@ async def login(payload: LoginRequest, response: Response):
     response.set_cookie(
         key=COOKIE_NAME,
         value=token,
-        max_age=SESSION_TTL_SECONDS,
+        max_age=COOKIE_MAX_AGE_SECONDS,
         httponly=True,
         samesite="lax",
     )
-    return {"ok": True}
+    info = inspect_session_token(token)
+    return {
+        "ok": True,
+        "timeout_minutes": info["timeout_minutes"],
+        "remaining_seconds": info["remaining_seconds"],
+        "expires_at": info["expires_at"],
+    }
 
 
 @app.post("/api/auth/logout")
@@ -553,6 +569,7 @@ async def browse_local_pi_folders(subpath: str = Query(default="")):
 async def browse_remote_shared_drive_folders(
     shared_drive_id: str = Query(...),
     subpath: str = Query(default=""),
+    include_files: bool = Query(default=False),
 ):
     sa = select_best_available_sa()
     if not sa:
@@ -562,15 +579,36 @@ async def browse_remote_shared_drive_folders(
         raise HTTPException(status_code=400, detail="Chưa có Service Account nào khả dụng để duyệt Shared Drive.")
 
     clean_sub = subpath.strip("/")
-    parent_sub = None if not clean_sub else ("/".join(clean_sub.split("/")[:-1]))
-    ok, folders, msg = await list_remote_directories(sa["filename"], shared_drive_id, clean_sub)
+    selected_file_rel: Optional[str] = None
+    ok, folders, files, msg = await list_remote_directories(
+        sa["filename"],
+        shared_drive_id,
+        clean_sub,
+        include_files=include_files,
+    )
     if not ok:
         raise HTTPException(status_code=400, detail=msg)
 
+    # Nếu đường dẫn đang trỏ trực tiếp tới 1 file trên Shared Drive nguồn, mở thư mục cha và đánh dấu file đó
+    if include_files and clean_sub and not folders and len(files) == 1 and files[0]["name"] == clean_sub.split("/")[-1]:
+        selected_file_rel = clean_sub
+        clean_sub = "/".join(clean_sub.split("/")[:-1])
+        ok, folders, files, msg = await list_remote_directories(
+            sa["filename"],
+            shared_drive_id,
+            clean_sub,
+            include_files=True,
+        )
+        if not ok:
+            raise HTTPException(status_code=400, detail=msg)
+
+    parent_sub = None if not clean_sub else ("/".join(clean_sub.split("/")[:-1]))
     return {
         "current_path": clean_sub,
         "parent_path": parent_sub,
+        "selected_file": selected_file_rel,
         "folders": folders,
+        "files": files,
     }
 
 
@@ -589,12 +627,26 @@ async def mkdir_on_remote_shared_drive(payload: RemoteMkdirRequest):
 
 
 def _validate_job_payload(payload: SyncJobPayload) -> None:
+    if payload.job_type not in ("local_to_drive", "drive_to_drive"):
+        raise HTTPException(status_code=400, detail="Loại tác vụ không hợp lệ.")
     if payload.sync_mode not in ("copy", "sync", "move"):
         raise HTTPException(status_code=400, detail="Chế độ đồng bộ chỉ nhận copy, sync hoặc move.")
-    try:
-        resolve_local_source_path(payload.source_path)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+    if payload.job_type == "drive_to_drive":
+        if not payload.src_shared_drive_id.strip():
+            raise HTTPException(status_code=400, detail="Vui lòng chọn Bộ nhớ dùng chung nguồn.")
+        if (
+            payload.src_shared_drive_id.strip() == payload.shared_drive_id.strip()
+            and payload.source_path.strip("/") == payload.dest_path.strip("/")
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="Nguồn và đích trên cùng một Bộ nhớ dùng chung không được trùng đường dẫn.",
+            )
+    else:
+        try:
+            resolve_local_source_path(payload.source_path)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
     ok, msg = validate_cron_expression(payload.cron_expr)
     if not ok:
         raise HTTPException(status_code=400, detail=msg)
@@ -612,11 +664,15 @@ async def list_jobs():
         jid = int(d["id"])
         d["is_running"] = is_job_running(jid)
         d["next_run_at"] = next_runs.get(jid)
-        try:
-            sp = resolve_local_source_path(d.get("source_path") or "")
-            d["source_is_file"] = sp.is_file()
-        except Exception:
-            d["source_is_file"] = False
+        d["job_type"] = d.get("job_type") or "local_to_drive"
+        if d["job_type"] == "drive_to_drive":
+            d["source_is_file"] = bool(d.get("source_is_file"))
+        else:
+            try:
+                sp = resolve_local_source_path(d.get("source_path") or "")
+                d["source_is_file"] = sp.is_file()
+            except Exception:
+                d["source_is_file"] = bool(d.get("source_is_file"))
         items.append(d)
     return {"items": items}
 
@@ -625,18 +681,32 @@ async def list_jobs():
 async def create_job(payload: SyncJobPayload):
     _validate_job_payload(payload)
     now = utc_now_iso()
+    is_d2d = payload.job_type == "drive_to_drive"
+    src_clean = payload.source_path.strip().strip("/" if is_d2d else "/\\")
+    source_is_file = payload.source_is_file
+    if not is_d2d:
+        try:
+            source_is_file = resolve_local_source_path(src_clean).is_file()
+        except Exception:
+            pass
+
     with get_db() as conn:
         cur = conn.execute(
             """
             INSERT INTO sync_jobs (
-                name, source_path, shared_drive_id, shared_drive_name, dest_path,
+                name, job_type, src_shared_drive_id, src_shared_drive_name,
+                source_path, source_is_file, shared_drive_id, shared_drive_name, dest_path,
                 sync_mode, cron_expr, enabled, bwlimit, transfers, chunk_size,
                 exclude_patterns, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 payload.name.strip(),
-                payload.source_path.strip().strip("/\\"),
+                payload.job_type,
+                payload.src_shared_drive_id.strip() if is_d2d else "",
+                payload.src_shared_drive_name.strip() if is_d2d else "",
+                src_clean,
+                1 if source_is_file else 0,
                 payload.shared_drive_id.strip(),
                 payload.shared_drive_name.strip(),
                 payload.dest_path.strip().strip("/"),
@@ -658,6 +728,15 @@ async def create_job(payload: SyncJobPayload):
 @app.put("/api/jobs/{job_id}", dependencies=[Depends(require_auth)])
 async def update_job(job_id: int, payload: SyncJobPayload):
     _validate_job_payload(payload)
+    is_d2d = payload.job_type == "drive_to_drive"
+    src_clean = payload.source_path.strip().strip("/" if is_d2d else "/\\")
+    source_is_file = payload.source_is_file
+    if not is_d2d:
+        try:
+            source_is_file = resolve_local_source_path(src_clean).is_file()
+        except Exception:
+            pass
+
     with get_db() as conn:
         exists = conn.execute("SELECT id FROM sync_jobs WHERE id = ?", (job_id,)).fetchone()
         if not exists:
@@ -665,14 +744,19 @@ async def update_job(job_id: int, payload: SyncJobPayload):
         conn.execute(
             """
             UPDATE sync_jobs
-            SET name = ?, source_path = ?, shared_drive_id = ?, shared_drive_name = ?,
+            SET name = ?, job_type = ?, src_shared_drive_id = ?, src_shared_drive_name = ?,
+                source_path = ?, source_is_file = ?, shared_drive_id = ?, shared_drive_name = ?,
                 dest_path = ?, sync_mode = ?, cron_expr = ?, enabled = ?, bwlimit = ?,
                 transfers = ?, chunk_size = ?, exclude_patterns = ?
             WHERE id = ?
             """,
             (
                 payload.name.strip(),
-                payload.source_path.strip().strip("/\\"),
+                payload.job_type,
+                payload.src_shared_drive_id.strip() if is_d2d else "",
+                payload.src_shared_drive_name.strip() if is_d2d else "",
+                src_clean,
+                1 if source_is_file else 0,
                 payload.shared_drive_id.strip(),
                 payload.shared_drive_name.strip(),
                 payload.dest_path.strip().strip("/"),
@@ -791,6 +875,7 @@ async def get_settings_api():
     return {
         "sa_daily_limit_gb": float(s.get("sa_daily_limit_gb", "720")),
         "sa_cooldown_hours": float(s.get("sa_cooldown_hours", "24")),
+        "session_timeout_minutes": get_session_timeout_minutes(),
         "telegram_enabled": s.get("telegram_enabled") == "1",
         "telegram_bot_token": s.get("telegram_bot_token", ""),
         "telegram_chat_id": s.get("telegram_chat_id", ""),
@@ -806,6 +891,7 @@ async def save_settings_api(payload: SettingsPayload):
         {
             "sa_daily_limit_gb": str(payload.sa_daily_limit_gb),
             "sa_cooldown_hours": str(payload.sa_cooldown_hours),
+            "session_timeout_minutes": str(payload.session_timeout_minutes),
             "telegram_enabled": "1" if payload.telegram_enabled else "0",
             "telegram_bot_token": payload.telegram_bot_token.strip(),
             "telegram_chat_id": payload.telegram_chat_id.strip(),
@@ -814,7 +900,7 @@ async def save_settings_api(payload: SettingsPayload):
             "notify_on_error": "1" if payload.notify_on_error else "0",
         }
     )
-    return {"ok": True}
+    return {"ok": True, "session_timeout_minutes": payload.session_timeout_minutes}
 
 
 @app.post("/api/settings/test-telegram", dependencies=[Depends(require_auth)])

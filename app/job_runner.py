@@ -42,6 +42,7 @@ class LiveJobState:
     sync_mode: str
     trigger_type: str
     started_at: str
+    job_type: str = "local_to_drive"
     current_sa_id: int = 0
     current_sa_email: str = ""
     sa_rotations: int = 0
@@ -71,6 +72,7 @@ class LiveJobState:
             "run_id": self.run_id,
             "job_id": self.job_id,
             "job_name": self.job_name,
+            "job_type": self.job_type,
             "sync_mode": self.sync_mode,
             "trigger_type": self.trigger_type,
             "started_at": self.started_at,
@@ -144,13 +146,24 @@ async def trigger_job_background(job_id: int, trigger_type: str = "manual") -> T
             return False, "Không tìm thấy cấu hình Job.", None
         job = dict(job_row)
 
-    try:
-        src_path = resolve_local_source_path(job["source_path"])
-    except ValueError as exc:
-        return False, str(exc), None
+    job_type = (job.get("job_type") or "local_to_drive").strip()
+    src_path: Optional[Path] = None
 
-    if not src_path.exists():
-        return False, f"Đường dẫn nguồn (file hoặc thư mục) không tồn tại trên Pi: {src_path}", None
+    if job_type == "drive_to_drive":
+        src_drive_id = (job.get("src_shared_drive_id") or "").strip()
+        dst_drive_id = (job.get("shared_drive_id") or "").strip()
+        if not src_drive_id:
+            return False, "Thiếu thông tin Shared Drive nguồn cho tác vụ Clone.", None
+        if src_drive_id == dst_drive_id and (job.get("source_path") or "").strip("/") == (job.get("dest_path") or "").strip("/"):
+            return False, "Đường dẫn nguồn và đích trên cùng một Shared Drive không được trùng nhau.", None
+    else:
+        try:
+            src_path = resolve_local_source_path(job["source_path"])
+        except ValueError as exc:
+            return False, str(exc), None
+
+        if not src_path.exists():
+            return False, f"Đường dẫn nguồn (file hoặc thư mục) không tồn tại trên Pi: {src_path}", None
 
     first_sa = select_best_available_sa()
     if not first_sa:
@@ -182,6 +195,7 @@ async def trigger_job_background(job_id: int, trigger_type: str = "manual") -> T
         sync_mode=job["sync_mode"],
         trigger_type=trigger_type,
         started_at=started_at,
+        job_type=job_type,
     )
     ACTIVE_JOBS[job_id] = state
 
@@ -192,7 +206,7 @@ async def trigger_job_background(job_id: int, trigger_type: str = "manual") -> T
 async def _execute_job_with_rotation(
     job: Dict[str, Any],
     state: LiveJobState,
-    src_path: Path,
+    src_path: Optional[Path],
 ) -> None:
     job_id = int(job["id"])
     binary = get_rclone_binary() or "rclone"
@@ -207,7 +221,18 @@ async def _execute_job_with_rotation(
     final_error: Optional[str] = None
     start_monotonic = time.monotonic()
 
-    is_single_file = src_path.is_file()
+    is_drive_to_drive = (job.get("job_type") or "local_to_drive") == "drive_to_drive"
+    if is_drive_to_drive:
+        is_single_file = bool(job.get("source_is_file"))
+        src_clean = (job.get("source_path") or "").strip("/")
+        source_arg = f"gdrive_src:{src_clean}" if src_clean else "gdrive_src:"
+        src_display = f"SharedDrive({job.get('src_shared_drive_name') or job.get('src_shared_drive_id')})/{src_clean}"
+    else:
+        assert src_path is not None
+        is_single_file = src_path.is_file()
+        source_arg = str(src_path)
+        src_display = str(src_path)
+
     raw_mode = job["sync_mode"] if job["sync_mode"] in ("copy", "sync", "move") else "copy"
     # Với file đơn lẻ, dùng copy thay cho sync để tránh xóa nhầm các file khác trong thư mục đích trên Drive
     mode = "copy" if (is_single_file and raw_mode == "sync") else raw_mode
@@ -215,7 +240,8 @@ async def _execute_job_with_rotation(
     remote_target = f"gdrive:{dest_clean}" if dest_clean else "gdrive:"
 
     state.add_log(
-        f"Khởi chạy Job '{job['name']}' | Nguồn ({'FILE' if is_single_file else 'THƯ MỤC'}): {src_path} -> "
+        f"Khởi chạy Job '{job['name']}' [{'SERVER-SIDE CLONE' if is_drive_to_drive else 'PI -> DRIVE'}] | "
+        f"Nguồn ({'FILE' if is_single_file else 'THƯ MỤC'}): {src_display} -> "
         f"Shared Drive ({job.get('shared_drive_name') or job['shared_drive_id']})/{dest_clean} | "
         f"Chế độ: {mode.upper()}{' (DRY-RUN)' if is_dry_run else ''}"
     )
@@ -258,15 +284,20 @@ async def _execute_job_with_rotation(
             quota_hit_detected = False
             stderr_error_lines: Deque[str] = deque(maxlen=40)
 
-            with temp_gdrive_config(sa["filename"], shared_drive_id=job["shared_drive_id"]) as conf_path:
+            with temp_gdrive_config(
+                sa["filename"],
+                shared_drive_id=job["shared_drive_id"],
+                src_shared_drive_id=job.get("src_shared_drive_id") if is_drive_to_drive else None,
+            ) as conf_path:
                 cmd: List[str] = [
                     binary,
                     mode,
-                    str(src_path),
+                    source_arg,
                     remote_target,
                     "--config",
                     str(conf_path),
                     "--drive-stop-on-upload-limit",
+                    "--drive-server-side-across-configs",
                     "--drive-chunk-size",
                     (job.get("chunk_size") or "32M").strip(),
                     "--transfers",
@@ -279,14 +310,14 @@ async def _execute_job_with_rotation(
                     "-v",
                 ]
 
-                if mode == "move" and not is_single_file:
+                if mode == "move" and not is_single_file and not is_drive_to_drive:
                     cmd.append("--delete-empty-src-dirs")
 
                 if is_dry_run:
                     cmd.append("--dry-run")
 
                 bwlimit = (job.get("bwlimit") or "").strip()
-                if bwlimit:
+                if bwlimit and not is_drive_to_drive:
                     cmd.extend(["--bwlimit", bwlimit])
 
                 # Rclone không cho phép cờ --exclude khi nguồn truyền vào là 1 file đơn lẻ
@@ -326,9 +357,17 @@ async def _execute_job_with_rotation(
                     stats_obj = entry.get("stats")
 
                     if stats_obj and isinstance(stats_obj, dict):
-                        cur_bytes = int(stats_obj.get("bytes") or 0)
+                        cur_bytes = max(
+                            int(stats_obj.get("bytes") or 0),
+                            int(stats_obj.get("serverSideCopyBytes") or 0),
+                            int(stats_obj.get("serverSideMoveBytes") or 0),
+                        )
                         tot_bytes = int(stats_obj.get("totalBytes") or 0)
-                        cur_files = int(stats_obj.get("transfers") or 0)
+                        cur_files = max(
+                            int(stats_obj.get("transfers") or 0),
+                            int(stats_obj.get("serverSideCopies") or 0),
+                            int(stats_obj.get("serverSideMoves") or 0),
+                        )
                         tot_files = int(stats_obj.get("totalTransfers") or 0)
                         speed = float(stats_obj.get("speed") or 0.0)
                         eta = stats_obj.get("eta")

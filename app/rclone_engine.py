@@ -42,8 +42,9 @@ async def get_rclone_version() -> Dict[str, Any]:
 def temp_gdrive_config(
     sa_filename: str,
     shared_drive_id: Optional[str] = None,
+    src_shared_drive_id: Optional[str] = None,
 ) -> Generator[Path, None, None]:
-    """Tạo file cấu hình Rclone cô lập cho từng tác vụ, tự xóa ngay khi hoàn tất."""
+    """Tạo file cấu hình Rclone cô lập cho từng tác vụ (hỗ trợ cả Pi -> Drive và Server-Side Drive -> Drive)."""
     ensure_directories()
     sa_path = resolve_sa_file_path(sa_filename)
     if not sa_path.is_file():
@@ -61,6 +62,20 @@ def temp_gdrive_config(
     ]
     if shared_drive_id:
         lines.append(f"team_drive = {shared_drive_id.strip()}")
+
+    if src_shared_drive_id:
+        lines.extend(
+            [
+                "",
+                "[gdrive_src]",
+                "type = drive",
+                "scope = drive",
+                f"service_account_file = {sa_posix}",
+                "stop_on_upload_limit = true",
+                "server_side_across_configs = true",
+                f"team_drive = {src_shared_drive_id.strip()}",
+            ]
+        )
 
     conf_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     try:
@@ -174,21 +189,21 @@ async def list_remote_directories(
     sa_filename: str,
     shared_drive_id: str,
     remote_subpath: str = "",
-) -> Tuple[bool, List[Dict[str, str]], str]:
-    """Duyệt cây thư mục trên Google Shared Drive để người dùng chọn thư mục đích trực quan."""
+    include_files: bool = False,
+) -> Tuple[bool, List[Dict[str, str]], List[Dict[str, Any]], str]:
+    """Duyệt cây thư mục (và tệp tin nếu bật include_files) trên Google Shared Drive."""
     binary = get_rclone_binary()
     if not binary:
-        return False, [], "Không tìm thấy binary rclone."
+        return False, [], [], "Không tìm thấy binary rclone."
 
     clean_sub = remote_subpath.strip("/")
     target = f"gdrive:{clean_sub}" if clean_sub else "gdrive:"
     try:
         with temp_gdrive_config(sa_filename, shared_drive_id=shared_drive_id) as conf_path:
-            proc = await asyncio.create_subprocess_exec(
+            cmd = [
                 binary,
                 "lsjson",
                 target,
-                "--dirs-only",
                 "--max-depth",
                 "1",
                 "--no-modtime",
@@ -201,23 +216,35 @@ async def list_remote_directories(
                 "20s",
                 "--retries",
                 "1",
+            ]
+            if not include_files:
+                cmd.append("--dirs-only")
+
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=25.0)
             if proc.returncode != 0:
-                return False, [], translate_gdrive_error(stderr.decode("utf-8", errors="replace"))
+                return False, [], [], translate_gdrive_error(stderr.decode("utf-8", errors="replace"))
             items = json.loads(stdout.decode("utf-8", errors="replace") or "[]")
-            folders = []
+            folders: List[Dict[str, str]] = []
+            files: List[Dict[str, Any]] = []
             for it in items:
                 name = it.get("Name", "")
-                if name:
-                    full_path = f"{clean_sub}/{name}" if clean_sub else name
+                if not name:
+                    continue
+                full_path = f"{clean_sub}/{name}" if clean_sub else name
+                if it.get("IsDir", not include_files):
                     folders.append({"name": name, "path": full_path})
+                elif include_files:
+                    files.append({"name": name, "path": full_path, "size": int(it.get("Size") or 0)})
             folders.sort(key=lambda x: x["name"].lower())
-            return True, folders, "OK"
+            files.sort(key=lambda x: x["name"].lower())
+            return True, folders, files, "OK"
     except Exception as exc:
-        return False, [], f"Không đọc được thư mục đích: {exc}"
+        return False, [], [], f"Không đọc được dữ liệu Shared Drive: {exc}"
 
 
 async def create_remote_directory(

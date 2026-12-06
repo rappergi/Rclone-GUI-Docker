@@ -9,13 +9,11 @@ services:
     dns:
       - 8.8.8.8
       - 1.1.1.1
+    env_file:
+      - ./config.env
     ports:
       - "${APP_PORT:-8080}:8080"
     environment:
-      - TZ=${TZ:-Asia/Ho_Chi_Minh}
-      - APP_PASSWORD=${APP_PASSWORD:-admin123}
-      - SECRET_KEY=${SECRET_KEY:-change-this-secret-key-on-your-pi4}
-      - SA_DAILY_LIMIT_GB=${SA_DAILY_LIMIT_GB:-720}
       - CONFIG_DIR=/config
       - DATA_DIR=/data
       - HOST_SA_DIR=/host_sa
@@ -24,7 +22,7 @@ services:
       - ./config:/config
 
       # Existing folder of Service Account .json files on Raspberry Pi (mounted Read-Only)
-      # Set PI_SA_PATH=/home/rappergi/SA in .env to auto-load all SAs from your Pi
+      # Set PI_SA_PATH=/home/rappergi/SA in config.env to auto-load all SAs from your Pi
       - ${PI_SA_PATH:-./sa_host}:/host_sa:ro
 
       # Mount Raspberry Pi folders to sync to Google Shared Drive.

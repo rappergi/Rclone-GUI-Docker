@@ -6,7 +6,13 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Generator, List, Optional
 
-from app.config import DB_PATH, DEFAULT_SA_DAILY_LIMIT_GB, HOST_SA_DIR, ensure_directories
+from app.config import (
+    DB_PATH,
+    DEFAULT_SA_DAILY_LIMIT_GB,
+    DEFAULT_SESSION_TIMEOUT_MINUTES,
+    HOST_SA_DIR,
+    ensure_directories,
+)
 
 
 def utc_now_iso() -> str:
@@ -71,7 +77,11 @@ def init_db() -> None:
             CREATE TABLE IF NOT EXISTS sync_jobs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT NOT NULL,
+                job_type TEXT DEFAULT 'local_to_drive',
+                src_shared_drive_id TEXT DEFAULT '',
+                src_shared_drive_name TEXT DEFAULT '',
                 source_path TEXT NOT NULL,
+                source_is_file INTEGER DEFAULT 0,
                 shared_drive_id TEXT NOT NULL,
                 shared_drive_name TEXT DEFAULT '',
                 dest_path TEXT DEFAULT '',
@@ -114,10 +124,26 @@ def init_db() -> None:
             """
         )
 
+        # Tự động nâng cấp schema cho các database đã tạo từ phiên bản trước
+        existing_cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(sync_jobs)").fetchall()
+        }
+        migrations = [
+            ("job_type", "TEXT DEFAULT 'local_to_drive'"),
+            ("src_shared_drive_id", "TEXT DEFAULT ''"),
+            ("src_shared_drive_name", "TEXT DEFAULT ''"),
+            ("source_is_file", "INTEGER DEFAULT 0"),
+        ]
+        for col_name, col_def in migrations:
+            if col_name not in existing_cols:
+                conn.execute(f"ALTER TABLE sync_jobs ADD COLUMN {col_name} {col_def}")
+
         # Khởi tạo cài đặt mặc định nếu chưa có
         defaults = {
             "sa_daily_limit_gb": str(DEFAULT_SA_DAILY_LIMIT_GB),
             "sa_cooldown_hours": "24",
+            "session_timeout_minutes": str(DEFAULT_SESSION_TIMEOUT_MINUTES),
             "telegram_enabled": "0",
             "telegram_bot_token": "",
             "telegram_chat_id": "",

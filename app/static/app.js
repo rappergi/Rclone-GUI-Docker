@@ -10,6 +10,8 @@ let state = {
   folderLastData: null,
   hostSaInfo: null,
   pollTimer: null,
+  sessionTimer: null,
+  sessionExpiresAt: null,
 };
 
 // -------------------- Utilities --------------------
@@ -75,6 +77,33 @@ function showToast(msg, type = "info") {
   setTimeout(() => el.remove(), 4200);
 }
 
+function stopBackgroundTimers() {
+  if (state.pollTimer) {
+    clearInterval(state.pollTimer);
+    state.pollTimer = null;
+  }
+  if (state.sessionTimer) {
+    clearInterval(state.sessionTimer);
+    state.sessionTimer = null;
+  }
+}
+
+async function forceAutoLogout(reasonMsg) {
+  stopBackgroundTimers();
+  state.sessionExpiresAt = null;
+  document.querySelectorAll(".modal-backdrop.open").forEach((m) => m.classList.remove("open"));
+  try {
+    await fetch("/api/auth/logout", { method: "POST" });
+  } catch {
+    // ignore
+  }
+  const overlay = document.getElementById("loginOverlay");
+  if (!overlay.classList.contains("open")) {
+    overlay.classList.add("open");
+    if (reasonMsg) showToast(reasonMsg, "error");
+  }
+}
+
 async function api(url, options = {}) {
   const opts = { ...options, headers: { ...(options.headers || {}) } };
   if (opts.body && !(opts.body instanceof FormData) && typeof opts.body === "object") {
@@ -82,11 +111,11 @@ async function api(url, options = {}) {
     opts.body = JSON.stringify(opts.body);
   }
   const resp = await fetch(url, opts);
-  if (resp.status === 401) {
-    document.getElementById("loginOverlay").classList.add("open");
-    throw new Error("Vui lòng đăng nhập.");
-  }
   const data = await resp.json().catch(() => ({}));
+  if (resp.status === 401 && !url.includes("/api/auth/login")) {
+    await forceAutoLogout(data.detail || "Phiên đăng nhập đã hết hạn, vui lòng đăng nhập lại.");
+    throw new Error(data.detail || "Phiên đăng nhập đã hết hạn.");
+  }
   if (!resp.ok) {
     throw new Error(data.detail || `Lỗi HTTP ${resp.status}`);
   }
@@ -94,6 +123,43 @@ async function api(url, options = {}) {
 }
 
 // -------------------- Auth & Navigation --------------------
+
+function startSessionCountdown(expiresAtEpochSec) {
+  if (state.sessionTimer) clearInterval(state.sessionTimer);
+  state.sessionExpiresAt = expiresAtEpochSec;
+  const logoutBtn = document.getElementById("logoutBtn");
+  if (!expiresAtEpochSec) {
+    logoutBtn.textContent = "Đăng xuất";
+    return;
+  }
+
+  const tick = () => {
+    const rem = Math.floor(state.sessionExpiresAt - Date.now() / 1000);
+    if (rem <= 0) {
+      forceAutoLogout("Đã hết thời gian phiên đăng nhập, vui lòng đăng nhập lại.");
+      return;
+    }
+    const mins = Math.floor(rem / 60);
+    const secs = rem % 60;
+    logoutBtn.textContent = mins >= 60
+      ? `Đăng xuất (${Math.floor(mins / 60)}h ${mins % 60}p)`
+      : `Đăng xuất (${mins}p ${String(secs).padStart(2, "0")}s)`;
+  };
+  tick();
+  state.sessionTimer = setInterval(tick, 1000);
+}
+
+async function syncSessionStatus() {
+  const auth = await fetch("/api/auth/status").then((r) => r.json());
+  const logoutBtn = document.getElementById("logoutBtn");
+  logoutBtn.style.display = auth.auth_enabled ? "inline-flex" : "none";
+  if (auth.auth_enabled && auth.authenticated && auth.expires_at) {
+    startSessionCountdown(auth.expires_at);
+  } else if (auth.auth_enabled && !auth.authenticated) {
+    await forceAutoLogout("Phiên đăng nhập đã hết hạn, vui lòng đăng nhập lại.");
+  }
+  return auth;
+}
 
 async function checkAuthAndBoot() {
   const auth = await fetch("/api/auth/status").then((r) => r.json());
@@ -105,6 +171,9 @@ async function checkAuthAndBoot() {
     return;
   }
   document.getElementById("loginOverlay").classList.remove("open");
+  if (auth.auth_enabled && auth.expires_at) {
+    startSessionCountdown(auth.expires_at);
+  }
   await refreshAll();
   startLivePolling();
 }
@@ -227,7 +296,7 @@ function renderLiveJobs() {
           <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
             <div>
               <strong style="font-size:15px;">${escapeHtml(aj.job_name)}</strong>
-              <span class="badge badge-running" style="margin-left:8px;">${escapeHtml(aj.sync_mode.toUpperCase())}${aj.trigger_type === "dry_run" ? " • DRY-RUN" : ""}</span>
+              <span class="badge badge-running" style="margin-left:8px;">${aj.job_type === "drive_to_drive" ? "☁️⇄☁️ SERVER-SIDE CLONE • " : ""}${escapeHtml(aj.sync_mode.toUpperCase())}${aj.trigger_type === "dry_run" ? " • DRY-RUN" : ""}</span>
             </div>
             <button class="btn btn-sm btn-danger" onclick="stopJob(${aj.job_id})">⏹ Dừng ngay</button>
           </div>
@@ -286,12 +355,37 @@ function statusBadgeHtml(st, isRunning) {
   return `<span class="badge badge-muted">Chưa chạy</span>`;
 }
 
+function formatJobSourceHtml(j, compact = false) {
+  const isClone = j.job_type === "drive_to_drive";
+  const icon = j.source_is_file ? "📄" : "📁";
+  if (isClone) {
+    const srcName = escapeHtml(j.src_shared_drive_name || j.src_shared_drive_id);
+    const dstName = escapeHtml(j.shared_drive_name || j.shared_drive_id);
+    const srcSub = j.source_path ? `/${escapeHtml(j.source_path)}` : "";
+    const dstSub = j.dest_path ? `/${escapeHtml(j.dest_path)}` : "";
+    if (compact) {
+      return `☁️ ${srcName}${srcSub} → ☁️ ${dstName}${dstSub}`;
+    }
+    return `
+      <div style="color:#34d399;">☁️ Nguồn (${j.source_is_file ? "File" : "Thư mục"}): ${srcName}${srcSub}</div>
+      <div style="color:#60a5fa;">☁️ Đích: ${dstName}${dstSub}</div>
+    `;
+  }
+  if (compact) {
+    return `${icon} /data/${escapeHtml(j.source_path)} → ${escapeHtml(j.shared_drive_name || j.shared_drive_id)}/${escapeHtml(j.dest_path)}`;
+  }
+  return `
+    <div>${icon} ${j.source_is_file ? "File Pi" : "Thư mục Pi"}: /data/${escapeHtml(j.source_path)}</div>
+    <div style="color:#60a5fa;">☁️ Đích: ${escapeHtml(j.shared_drive_name || j.shared_drive_id)}/${escapeHtml(j.dest_path)}</div>
+  `;
+}
+
 function renderJobsTables() {
   const quickBox = document.getElementById("quickJobsContainer");
   const fullBox = document.getElementById("jobsTableContainer");
 
   if (!state.jobs.length) {
-    const empty = `<div class="empty-state">Chưa có tác vụ đồng bộ nào. Hãy bấm <strong>+ Tạo tác vụ đồng bộ</strong> để bắt đầu.</div>`;
+    const empty = `<div class="empty-state">Chưa có tác vụ nào. Hãy bấm <strong>+ Đồng bộ Pi → Drive</strong> hoặc <strong>☁️⇄☁️ Clone Shared Drive</strong> để bắt đầu.</div>`;
     quickBox.innerHTML = empty;
     fullBox.innerHTML = empty;
     return;
@@ -302,7 +396,7 @@ function renderJobsTables() {
       <thead>
         <tr>
           <th>Tác vụ</th>
-          <th>Nguồn (Pi) → Đích (Shared Drive)</th>
+          <th>Nguồn → Đích</th>
           <th>Lịch kế tiếp</th>
           <th>Trạng thái</th>
           <th>Thao tác nhanh</th>
@@ -313,8 +407,12 @@ function renderJobsTables() {
           .map(
             (j) => `
           <tr>
-            <td><strong>${escapeHtml(j.name)}</strong> <span class="badge badge-muted">${escapeHtml(j.sync_mode.toUpperCase())}</span></td>
-            <td class="mono">${j.source_is_file ? "📄" : "📁"} /data/${escapeHtml(j.source_path)} → ${escapeHtml(j.shared_drive_name || j.shared_drive_id)}/${escapeHtml(j.dest_path)}</td>
+            <td>
+              <strong>${escapeHtml(j.name)}</strong>
+              ${j.job_type === "drive_to_drive" ? '<span class="badge badge-ready">☁️⇄☁️ CLONE</span>' : ""}
+              <span class="badge badge-muted">${escapeHtml(j.sync_mode.toUpperCase())}</span>
+            </td>
+            <td class="mono">${formatJobSourceHtml(j, true)}</td>
             <td>${j.cron_expr && j.enabled ? formatDateTime(j.next_run_at) : '<span class="hint">Thủ công</span>'}</td>
             <td>${statusBadgeHtml(j.last_status, j.is_running)}</td>
             <td>
@@ -339,8 +437,8 @@ function renderJobsTables() {
       <thead>
         <tr>
           <th>Tên tác vụ</th>
-          <th>Đường dẫn đồng bộ</th>
-          <th>Chế độ &amp; Băng thông</th>
+          <th>Đường dẫn đồng bộ / Clone</th>
+          <th>Chế độ &amp; Luồng</th>
           <th>Lịch Cron</th>
           <th>Trạng thái</th>
           <th>Hành động</th>
@@ -355,13 +453,11 @@ function renderJobsTables() {
               <strong>${escapeHtml(j.name)}</strong>
               <div class="hint">Chạy gần nhất: ${formatDateTime(j.last_run_at)}</div>
             </td>
-            <td class="mono">
-              <div>${j.source_is_file ? "📄 File" : "📁 Thư mục"}: /data/${escapeHtml(j.source_path)}</div>
-              <div style="color:#60a5fa;">Drive: ${escapeHtml(j.shared_drive_name || j.shared_drive_id)}/${escapeHtml(j.dest_path)}</div>
-            </td>
+            <td class="mono">${formatJobSourceHtml(j, false)}</td>
             <td>
+              ${j.job_type === "drive_to_drive" ? '<span class="badge badge-ready">SERVER-SIDE</span> ' : ""}
               <span class="badge badge-muted">${escapeHtml(j.sync_mode.toUpperCase())}</span>
-              <div class="hint">${j.transfers} luồng • ${escapeHtml(j.chunk_size)}${j.bwlimit ? ` • Giới hạn ${escapeHtml(j.bwlimit)}` : ""}</div>
+              <div class="hint">${j.transfers} luồng${j.job_type !== "drive_to_drive" ? ` • ${escapeHtml(j.chunk_size)}${j.bwlimit ? ` • Giới hạn ${escapeHtml(j.bwlimit)}` : ""}` : " • Trực tiếp trên Google"}</div>
             </td>
             <td>
               ${
@@ -419,20 +515,34 @@ async function deleteJob(jobId) {
   }
 }
 
-function populateDriveSelect(selectedId = "") {
-  const sel = document.getElementById("jobSharedDrive");
+function populateDriveSelect(selectedDestId = "", selectedSrcId = "") {
+  const destSel = document.getElementById("jobSharedDrive");
+  const srcSel = document.getElementById("jobSrcSharedDrive");
   if (!state.sharedDrives.length) {
-    sel.innerHTML = `<option value="">-- Bấm 🔍 bên cạnh để quét Bộ nhớ dùng chung --</option>`;
+    const emptyOpt = `<option value="">-- Bấm 🔍 bên cạnh để quét Bộ nhớ dùng chung --</option>`;
+    destSel.innerHTML = emptyOpt;
+    if (srcSel) srcSel.innerHTML = emptyOpt;
     return;
   }
-  sel.innerHTML = state.sharedDrives
-    .map(
-      (d) =>
-        `<option value="${escapeHtml(d.id)}" data-name="${escapeHtml(d.name)}" ${d.id === selectedId ? "selected" : ""}>
-          ${escapeHtml(d.name)} (${escapeHtml(d.id.slice(0, 10))}...)
-        </option>`
-    )
-    .join("");
+  const buildOpts = (selId) =>
+    state.sharedDrives
+      .map(
+        (d) =>
+          `<option value="${escapeHtml(d.id)}" data-name="${escapeHtml(d.name)}" ${d.id === selId ? "selected" : ""}>
+            ${escapeHtml(d.name)} (${escapeHtml(d.id.slice(0, 10))}...)
+          </option>`
+      )
+      .join("");
+  destSel.innerHTML = buildOpts(selectedDestId);
+  if (srcSel) srcSel.innerHTML = buildOpts(selectedSrcId);
+}
+
+function toggleJobTypeFields() {
+  const jobType = document.getElementById("jobType").value;
+  const isClone = jobType === "drive_to_drive";
+  document.getElementById("localSourceGroup").style.display = isClone ? "none" : "flex";
+  document.getElementById("driveSourceGroup").style.display = isClone ? "grid" : "none";
+  document.getElementById("bwlimitGroup").style.display = isClone ? "none" : "flex";
 }
 
 function applyCronPreset() {
@@ -447,20 +557,29 @@ function applyCronPreset() {
   }
 }
 
-function openJobModal(editJobId = null) {
+function openJobModal(editJobId = null, defaultType = "local_to_drive") {
   populateDriveSelect();
   const form = document.getElementById("jobForm");
   form.reset();
   document.getElementById("jobId").value = "";
-  document.getElementById("jobModalTitle").textContent = editJobId ? "Chỉnh sửa tác vụ đồng bộ" : "Tạo tác vụ đồng bộ mới";
+  document.getElementById("jobSourceIsFile").value = "0";
+  document.getElementById("jobType").value = defaultType;
 
   if (editJobId) {
     const j = state.jobs.find((x) => x.id === editJobId);
     if (j) {
+      const jType = j.job_type || "local_to_drive";
       document.getElementById("jobId").value = j.id;
+      document.getElementById("jobType").value = jType;
       document.getElementById("jobName").value = j.name;
-      document.getElementById("jobSourcePath").value = j.source_path;
-      populateDriveSelect(j.shared_drive_id);
+      document.getElementById("jobSourceIsFile").value = j.source_is_file ? "1" : "0";
+      if (jType === "drive_to_drive") {
+        document.getElementById("jobRemoteSourcePath").value = j.source_path || "";
+        populateDriveSelect(j.shared_drive_id, j.src_shared_drive_id || "");
+      } else {
+        document.getElementById("jobSourcePath").value = j.source_path || "";
+        populateDriveSelect(j.shared_drive_id, "");
+      }
       document.getElementById("jobDestPath").value = j.dest_path;
       document.getElementById("jobSyncMode").value = j.sync_mode;
       document.getElementById("jobBwlimit").value = j.bwlimit || "";
@@ -481,9 +600,18 @@ function openJobModal(editJobId = null) {
       document.getElementById("jobCronExpr").value = cronVal;
     }
   } else {
+    if (defaultType === "drive_to_drive" && state.sharedDrives.length >= 2) {
+      populateDriveSelect(state.sharedDrives[1].id, state.sharedDrives[0].id);
+    }
     applyCronPreset();
   }
 
+  toggleJobTypeFields();
+  document.getElementById("jobModalTitle").textContent = editJobId
+    ? "Chỉnh sửa tác vụ"
+    : document.getElementById("jobType").value === "drive_to_drive"
+      ? "Tạo tác vụ Clone Shared Drive (Server-Side)"
+      : "Tạo tác vụ Đồng bộ Pi → Shared Drive";
   document.getElementById("jobModal").classList.add("open");
 }
 
@@ -494,10 +622,20 @@ function closeJobModal() {
 document.getElementById("jobForm").addEventListener("submit", async (e) => {
   e.preventDefault();
   const id = document.getElementById("jobId").value;
+  const jobType = document.getElementById("jobType").value;
+  const isClone = jobType === "drive_to_drive";
+
   const driveSel = document.getElementById("jobSharedDrive");
-  const selectedOpt = driveSel.options[driveSel.selectedIndex];
+  const selectedDestOpt = driveSel.options[driveSel.selectedIndex];
   if (!driveSel.value) {
-    showToast("Vui lòng chọn hoặc quét một Bộ nhớ dùng chung trước.", "error");
+    showToast("Vui lòng chọn Bộ nhớ dùng chung đích.", "error");
+    return;
+  }
+
+  const srcDriveSel = document.getElementById("jobSrcSharedDrive");
+  const selectedSrcOpt = srcDriveSel.options[srcDriveSel.selectedIndex];
+  if (isClone && !srcDriveSel.value) {
+    showToast("Vui lòng chọn Bộ nhớ dùng chung nguồn.", "error");
     return;
   }
 
@@ -506,14 +644,20 @@ document.getElementById("jobForm").addEventListener("submit", async (e) => {
 
   const payload = {
     name: document.getElementById("jobName").value.trim(),
-    source_path: document.getElementById("jobSourcePath").value.trim(),
+    job_type: jobType,
+    src_shared_drive_id: isClone ? srcDriveSel.value : "",
+    src_shared_drive_name: isClone && selectedSrcOpt ? selectedSrcOpt.getAttribute("data-name") || "" : "",
+    source_path: isClone
+      ? document.getElementById("jobRemoteSourcePath").value.trim()
+      : document.getElementById("jobSourcePath").value.trim(),
+    source_is_file: document.getElementById("jobSourceIsFile").value === "1",
     shared_drive_id: driveSel.value,
-    shared_drive_name: selectedOpt ? selectedOpt.getAttribute("data-name") || "" : "",
+    shared_drive_name: selectedDestOpt ? selectedDestOpt.getAttribute("data-name") || "" : "",
     dest_path: document.getElementById("jobDestPath").value.trim(),
     sync_mode: document.getElementById("jobSyncMode").value,
     cron_expr: cronExpr,
     enabled: document.getElementById("jobEnabled").checked,
-    bwlimit: document.getElementById("jobBwlimit").value.trim(),
+    bwlimit: isClone ? "" : document.getElementById("jobBwlimit").value.trim(),
     transfers: Number(document.getElementById("jobTransfers").value || 4),
     chunk_size: document.getElementById("jobChunkSize").value,
     exclude_patterns: document.getElementById("jobExcludes").value.trim(),
@@ -525,7 +669,7 @@ document.getElementById("jobForm").addEventListener("submit", async (e) => {
       showToast("Đã cập nhật tác vụ!", "success");
     } else {
       await api("/api/jobs", { method: "POST", body: payload });
-      showToast("Đã tạo tác vụ đồng bộ mới!", "success");
+      showToast(isClone ? "Đã tạo tác vụ Clone Server-Side mới!" : "Đã tạo tác vụ đồng bộ mới!", "success");
     }
     closeJobModal();
     await refreshAll();
@@ -534,21 +678,35 @@ document.getElementById("jobForm").addEventListener("submit", async (e) => {
   }
 });
 
-// -------------------- Visual Folder Picker --------------------
+// -------------------- Visual Folder & File Picker --------------------
+
+function canPickSingleFileInCurrentMode() {
+  return state.folderMode === "local" || state.folderMode === "remote_src";
+}
 
 async function openFolderPicker(mode) {
   state.folderMode = mode;
   state.folderSelectedFile = null;
   document.getElementById("folderSearchInput").value = "";
-  if (mode === "remote") {
+
+  if (mode === "remote_dst" || mode === "remote") {
     const driveId = document.getElementById("jobSharedDrive").value;
     if (!driveId) {
-      showToast("Hãy chọn Bộ nhớ dùng chung trước khi duyệt thư mục đích.", "error");
+      showToast("Hãy chọn Bộ nhớ dùng chung đích trước khi duyệt.", "error");
       return;
     }
     state.folderCurrentPath = document.getElementById("jobDestPath").value.trim();
-    document.getElementById("folderModalTitle").textContent = "Chọn thư mục trên Shared Drive";
+    document.getElementById("folderModalTitle").textContent = "Chọn thư mục ĐÍCH trên Shared Drive";
     document.getElementById("mkdirRemoteBtn").style.display = "inline-flex";
+  } else if (mode === "remote_src") {
+    const srcDriveId = document.getElementById("jobSrcSharedDrive").value;
+    if (!srcDriveId) {
+      showToast("Hãy chọn Bộ nhớ dùng chung nguồn trước khi duyệt.", "error");
+      return;
+    }
+    state.folderCurrentPath = document.getElementById("jobRemoteSourcePath").value.trim();
+    document.getElementById("folderModalTitle").textContent = "Chọn Thư mục hoặc File NGUỒN trên Shared Drive";
+    document.getElementById("mkdirRemoteBtn").style.display = "none";
   } else {
     state.folderCurrentPath = document.getElementById("jobSourcePath").value.trim();
     document.getElementById("folderModalTitle").textContent = "Chọn Thư mục hoặc File trên Raspberry Pi (/data)";
@@ -568,9 +726,10 @@ function updateFolderPickerFooterUI() {
   const bannerText = document.getElementById("selectedFileText");
   const confirmBtn = document.getElementById("confirmFolderBtn");
 
-  if (state.folderMode === "local" && state.folderSelectedFile) {
+  if (canPickSingleFileInCurrentMode() && state.folderSelectedFile) {
     banner.style.display = "flex";
-    bannerText.textContent = `📄 Đang chọn file: /data/${state.folderSelectedFile}`;
+    const prefix = state.folderMode === "local" ? "/data/" : "SourceDrive:/";
+    bannerText.textContent = `📄 Đang chọn file: ${prefix}${state.folderSelectedFile}`;
     confirmBtn.textContent = "Chọn file này";
   } else {
     banner.style.display = "none";
@@ -605,11 +764,19 @@ async function loadFolderLevel(subpath = "") {
       state.folderCurrentPath = data.current_path;
       state.folderSelectedFile = data.selected_file || null;
       document.getElementById("folderCurrentPathText").textContent = `/data/${data.current_path}`;
+    } else if (state.folderMode === "remote_src") {
+      const srcDriveId = document.getElementById("jobSrcSharedDrive").value;
+      data = await api(
+        `/api/fs/remote?shared_drive_id=${encodeURIComponent(srcDriveId)}&subpath=${encodeURIComponent(subpath)}&include_files=true`
+      );
+      state.folderCurrentPath = data.current_path;
+      state.folderSelectedFile = data.selected_file || null;
+      document.getElementById("folderCurrentPathText").textContent = `SourceDrive:/${data.current_path}`;
     } else {
       const driveId = document.getElementById("jobSharedDrive").value;
       data = await api(`/api/fs/remote?shared_drive_id=${encodeURIComponent(driveId)}&subpath=${encodeURIComponent(subpath)}`);
       state.folderCurrentPath = data.current_path;
-      document.getElementById("folderCurrentPathText").textContent = `SharedDrive:/${data.current_path}`;
+      document.getElementById("folderCurrentPathText").textContent = `DestDrive:/${data.current_path}`;
     }
     state.folderLastData = data;
     updateFolderPickerFooterUI();
@@ -630,7 +797,8 @@ function renderFolderBrowserItems() {
 
   const q = (document.getElementById("folderSearchInput").value || "").trim().toLowerCase();
   const folders = (data.folders || []).filter((f) => !q || f.name.toLowerCase().includes(q));
-  const files = (data.files || []).filter((f) => !q || f.name.toLowerCase().includes(q));
+  const allowFiles = canPickSingleFileInCurrentMode();
+  const files = allowFiles ? (data.files || []).filter((f) => !q || f.name.toLowerCase().includes(q)) : [];
 
   let html = "";
   if (data.parent_path !== null && data.parent_path !== undefined) {
@@ -652,7 +820,7 @@ function renderFolderBrowserItems() {
       .join("");
   }
 
-  if (state.folderMode === "local" && files.length) {
+  if (allowFiles && files.length) {
     html += `<div class="folder-section-label">Tệp tin đơn lẻ (${files.length})</div>`;
     html += files
       .map((f) => {
@@ -669,7 +837,7 @@ function renderFolderBrowserItems() {
       .join("");
   }
 
-  if (!folders.length && !(state.folderMode === "local" && files.length)) {
+  if (!folders.length && !(allowFiles && files.length)) {
     html += `<div class="empty-state" style="padding:18px;">${q ? "Không tìm thấy mục nào khớp từ khóa." : "Thư mục này đang trống."}</div>`;
   }
 
@@ -678,7 +846,13 @@ function renderFolderBrowserItems() {
 
 function confirmFolderSelection() {
   if (state.folderMode === "local") {
+    const chosenFile = Boolean(state.folderSelectedFile);
+    document.getElementById("jobSourceIsFile").value = chosenFile ? "1" : "0";
     document.getElementById("jobSourcePath").value = state.folderSelectedFile || state.folderCurrentPath;
+  } else if (state.folderMode === "remote_src") {
+    const chosenFile = Boolean(state.folderSelectedFile);
+    document.getElementById("jobSourceIsFile").value = chosenFile ? "1" : "0";
+    document.getElementById("jobRemoteSourcePath").value = state.folderSelectedFile || state.folderCurrentPath;
   } else {
     document.getElementById("jobDestPath").value = state.folderCurrentPath;
   }
@@ -717,7 +891,7 @@ function renderHostSaControls() {
   const sel = document.getElementById("hostSaSubdirSelect");
   const info = state.hostSaInfo;
   if (!info || !info.mounted) {
-    hintEl.textContent = "Chưa mount thư mục /host_sa (Cấu hình PI_SA_PATH trong .env)";
+    hintEl.textContent = "Chưa mount thư mục /host_sa (Cấu hình PI_SA_PATH trong config.env)";
     return;
   }
   const subCount = (info.subdirs || []).length;
@@ -1088,6 +1262,7 @@ async function loadSettings() {
   const s = await api("/api/settings");
   document.getElementById("setSaLimitGb").value = s.sa_daily_limit_gb;
   document.getElementById("setSaCooldownHours").value = s.sa_cooldown_hours;
+  document.getElementById("setSessionTimeout").value = s.session_timeout_minutes ?? 30;
   document.getElementById("setTgEnabled").checked = s.telegram_enabled;
   document.getElementById("setTgToken").value = s.telegram_bot_token;
   document.getElementById("setTgChatId").value = s.telegram_chat_id;
@@ -1101,6 +1276,7 @@ document.getElementById("settingsForm").addEventListener("submit", async (e) => 
   const payload = {
     sa_daily_limit_gb: Number(document.getElementById("setSaLimitGb").value || 720),
     sa_cooldown_hours: Number(document.getElementById("setSaCooldownHours").value || 24),
+    session_timeout_minutes: Number(document.getElementById("setSessionTimeout").value || 30),
     telegram_enabled: document.getElementById("setTgEnabled").checked,
     telegram_bot_token: document.getElementById("setTgToken").value.trim(),
     telegram_chat_id: document.getElementById("setTgChatId").value.trim(),
@@ -1111,6 +1287,7 @@ document.getElementById("settingsForm").addEventListener("submit", async (e) => 
   try {
     await api("/api/settings", { method: "PUT", body: payload });
     showToast("Đã lưu cài đặt hệ thống!", "success");
+    await syncSessionStatus();
     await loadDashboard();
   } catch (err) {
     showToast(err.message, "error");
