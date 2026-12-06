@@ -1,0 +1,419 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Pi 4 Rclone GUI — Google Shared Drive & SA Rotation</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <!-- Màn hình đăng nhập -->
+  <div id="loginOverlay" class="login-overlay">
+    <div class="login-card">
+      <div class="brand" style="margin-bottom: 18px; padding: 0;">
+        <div class="brand-logo">R</div>
+        <div class="brand-text">
+          <h1>Pi 4 Rclone GUI</h1>
+          <span>Google Shared Drive Sync</span>
+        </div>
+      </div>
+      <form id="loginForm" class="form-group" style="gap: 12px;">
+        <label for="loginPassword">Mật khẩu quản trị</label>
+        <input type="password" id="loginPassword" placeholder="Nhập mật khẩu trong .env..." required autofocus />
+        <button type="submit" class="btn btn-primary" style="width: 100%; padding: 10px;">Đăng nhập</button>
+      </form>
+    </div>
+  </div>
+
+  <div class="app-shell">
+    <!-- Sidebar -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-logo">R</div>
+        <div class="brand-text">
+          <h1>Pi 4 Rclone GUI</h1>
+          <span>Shared Drive &amp; Multi-SA</span>
+        </div>
+      </div>
+
+      <nav class="nav-menu">
+        <button class="nav-btn active" data-tab="dashboard">
+          <span>📊 Tổng quan &amp; Tiến trình</span>
+          <span id="activeJobsBadge" class="nav-badge" style="display:none;">0</span>
+        </button>
+        <button class="nav-btn" data-tab="jobs">
+          <span>⏱️ Tác vụ &amp; Lịch Cron</span>
+        </button>
+        <button class="nav-btn" data-tab="sa">
+          <span>🔑 Service Accounts</span>
+        </button>
+        <button class="nav-btn" data-tab="drives">
+          <span>☁️ Bộ nhớ dùng chung</span>
+        </button>
+        <button class="nav-btn" data-tab="logs">
+          <span>📜 Lịch sử &amp; Cài đặt</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="sys-pill">
+          <strong id="rcloneVersionText">Đang kiểm tra Rclone...</strong>
+          <span id="sysTimezoneText">TZ: Asia/Ho_Chi_Minh</span>
+        </div>
+        <button id="logoutBtn" class="btn btn-sm" style="display:none; width:100%;">Đăng xuất</button>
+      </div>
+    </aside>
+
+    <!-- Main Content -->
+    <main class="main-area">
+      <!-- TAB 1: DASHBOARD -->
+      <section id="tab-dashboard" class="tab-panel active">
+        <div class="page-header">
+          <div>
+            <h2>Bảng điều khiển Raspberry Pi 4</h2>
+            <p>Giám sát truyền tải thời gian thực và hạn mức xoay vòng Service Account 24h</p>
+          </div>
+          <div class="btn-row">
+            <button class="btn btn-primary" onclick="openJobModal()">+ Tạo tác vụ đồng bộ</button>
+          </div>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-label">Service Account sẵn sàng</div>
+            <div class="kpi-value" id="kpiSaReady">0 / 0</div>
+            <div class="kpi-sub" id="kpiSaCapacity">Khả dụng hôm nay: 0 GB</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Đã upload trong 24 giờ</div>
+            <div class="kpi-value" id="kpiBytes24h">0 B</div>
+            <div class="kpi-sub" id="kpiSaCooldown">0 SA đang nghỉ cooldown</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Bộ nhớ dùng chung</div>
+            <div class="kpi-value" id="kpiDrivesCount">0</div>
+            <div class="kpi-sub">Shared Drives đã kết nối</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Tiến trình đang chạy</div>
+            <div class="kpi-value" id="kpiActiveCount">0</div>
+            <div class="kpi-sub" id="kpiTotalJobs">Trên tổng số 0 tác vụ</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">⚡ Tiến trình đang truyền tải trực tiếp</div>
+            <span class="hint">Tự động cập nhật mỗi 1.5 giây</span>
+          </div>
+          <div id="liveJobsContainer">
+            <div class="empty-state">Hiện không có tác vụ nào đang chạy.</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">🚀 Khởi chạy nhanh tác vụ</div>
+          </div>
+          <div id="quickJobsContainer" class="table-wrap"></div>
+        </div>
+      </section>
+
+      <!-- TAB 2: SYNC JOBS -->
+      <section id="tab-jobs" class="tab-panel">
+        <div class="page-header">
+          <div>
+            <h2>Tác vụ Đồng bộ &amp; Lập lịch Cron</h2>
+            <p>Cấu hình đồng bộ thư mục từ Raspberry Pi lên Google Drive Bộ nhớ dùng chung</p>
+          </div>
+          <button class="btn btn-primary" onclick="openJobModal()">+ Thêm tác vụ mới</button>
+        </div>
+
+        <div class="card">
+          <div id="jobsTableContainer" class="table-wrap"></div>
+        </div>
+      </section>
+
+      <!-- TAB 3: SERVICE ACCOUNTS -->
+      <section id="tab-sa" class="tab-panel">
+        <div class="page-header">
+          <div>
+            <h2>Nhóm Service Account &amp; Tự động xoay vòng</h2>
+            <p>Tải lên nhiều file <span class="mono">.json</span> để hệ thống tự động đổi SA khi chạm ngưỡng 720GB/24h</p>
+          </div>
+          <div class="btn-row">
+            <button class="btn" onclick="copyAllSaEmails()">📋 Copy toàn bộ Email SA</button>
+            <button class="btn" onclick="resetAllCooldowns()">♻️ Gỡ Cooldown tất cả</button>
+          </div>
+        </div>
+
+        <div id="saDropzone" class="dropzone" onclick="document.getElementById('saFileInput').click()">
+          <input type="file" id="saFileInput" accept=".json,application/json" multiple hidden />
+          <h4>📥 Kéo &amp; thả hàng loạt file Service Account (.json) vào đây</h4>
+          <p>Hoặc bấm để chọn nhiều file cùng lúc từ máy tính. Hệ thống tự lọc trùng theo <span class="mono">client_email</span>.</p>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">Danh sách Service Accounts</div>
+          </div>
+          <div id="saTableContainer" class="table-wrap"></div>
+        </div>
+      </section>
+
+      <!-- TAB 4: SHARED DRIVES -->
+      <section id="tab-drives" class="tab-panel">
+        <div class="page-header">
+          <div>
+            <h2>Google Drive — Bộ nhớ dùng chung (Shared Drives)</h2>
+            <p>Tự động quét danh sách Shared Drive và kiểm tra quyền truy cập cho cả nhóm Service Account</p>
+          </div>
+          <div class="btn-row">
+            <button id="scanDrivesBtn" class="btn btn-primary" onclick="scanSharedDrives()">🔍 Quét tự động từ Google Drive</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">Danh sách Bộ nhớ dùng chung đã lưu</div>
+          </div>
+          <div id="drivesTableContainer" class="table-wrap"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">Thêm Bộ nhớ dùng chung thủ công (Tùy chọn)</div>
+          </div>
+          <form id="manualDriveForm" class="form-grid">
+            <div class="form-group">
+              <label>Team Drive ID (Trên URL Google Drive)</label>
+              <input type="text" id="manualDriveId" placeholder="VD: 0AxxxxxxxxxxxxxxxxPVA" required />
+            </div>
+            <div class="form-group">
+              <label>Tên gợi nhớ</label>
+              <div class="input-with-btn">
+                <input type="text" id="manualDriveName" placeholder="VD: Kho Backup NAS Pi4" required />
+                <button type="submit" class="btn btn-primary">Lưu</button>
+              </div>
+            </div>
+          </form>
+        </div>
+
+        <div id="verifyPoolCard" class="card" style="display:none;">
+          <div class="card-header">
+            <div class="card-title" id="verifyPoolTitle">Kết quả kiểm tra quyền nhóm Service Account</div>
+          </div>
+          <div id="verifyPoolContainer" class="table-wrap"></div>
+        </div>
+      </section>
+
+      <!-- TAB 5: LOGS & SETTINGS -->
+      <section id="tab-logs" class="tab-panel">
+        <div class="page-header">
+          <div>
+            <h2>Lịch sử Phiên chạy &amp; Cài đặt Hệ thống</h2>
+            <p>Xem nhật ký đồng bộ chi tiết, cấu hình ngưỡng xoay vòng SA và thông báo Telegram</p>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">⚙️ Cấu hình Xoay vòng SA &amp; Telegram Bot</div>
+          </div>
+          <form id="settingsForm" class="form-grid">
+            <div class="form-group">
+              <label>Ngưỡng chủ động đổi SA mỗi 24h (GB)</label>
+              <input type="number" id="setSaLimitGb" min="1" max="750" step="1" />
+              <span class="hint">Google khóa upload ở 750GB/ngày/SA. Khuyên đặt 720 GB để xoay vòng mượt mà.</span>
+            </div>
+            <div class="form-group">
+              <label>Thời gian nghỉ Cooldown khi chạm trần (Giờ)</label>
+              <input type="number" id="setSaCooldownHours" min="1" max="72" step="1" />
+              <span class="hint">Mặc định 24 giờ theo chu kỳ hồi quota của Google Drive.</span>
+            </div>
+
+            <div class="form-group full" style="margin-top: 6px;">
+              <label class="check-row">
+                <input type="checkbox" id="setTgEnabled" />
+                <span>Bật gửi thông báo tự động qua Telegram Bot</span>
+              </label>
+            </div>
+
+            <div class="form-group">
+              <label>Telegram Bot Token</label>
+              <input type="password" id="setTgToken" placeholder="123456789:ABCdefGHIjklMNO..." />
+            </div>
+            <div class="form-group">
+              <label>Telegram Chat ID</label>
+              <div class="input-with-btn">
+                <input type="text" id="setTgChatId" placeholder="VD: 987654321 hoặc -100123456789" />
+                <button type="button" class="btn" onclick="testTelegram()">Gửi thử</button>
+              </div>
+            </div>
+
+            <div class="form-group full">
+              <div class="btn-row" style="gap: 20px; margin: 4px 0;">
+                <label class="check-row"><input type="checkbox" id="setNotifySuccess" /> Báo khi hoàn tất Job</label>
+                <label class="check-row"><input type="checkbox" id="setNotifyRotation" /> Báo khi xoay vòng SA</label>
+                <label class="check-row"><input type="checkbox" id="setNotifyError" /> Báo khi gặp lỗi / hết SA</label>
+              </div>
+            </div>
+
+            <div class="form-group full">
+              <button type="submit" class="btn btn-primary" style="width: fit-content;">💾 Lưu cài đặt</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">📜 Lịch sử đồng bộ gần đây</div>
+            <button class="btn btn-sm btn-danger" onclick="clearHistoryLogs()">Xóa lịch sử cũ</button>
+          </div>
+          <div id="runsTableContainer" class="table-wrap"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- MODAL: TẠO / SỬA SYNC JOB -->
+  <div id="jobModal" class="modal-backdrop">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 id="jobModalTitle">Tạo tác vụ đồng bộ mới</h3>
+        <button class="btn btn-sm" onclick="closeJobModal()">✕</button>
+      </div>
+      <form id="jobForm" class="form-grid">
+        <input type="hidden" id="jobId" />
+
+        <div class="form-group full">
+          <label>Tên tác vụ</label>
+          <input type="text" id="jobName" placeholder="VD: Đồng bộ dữ liệu ổ cứng ngoài lên Google Drive" required />
+        </div>
+
+        <div class="form-group full">
+          <label>Thư mục nguồn trên Raspberry Pi (bên trong /data)</label>
+          <div class="input-with-btn">
+            <input type="text" id="jobSourcePath" placeholder="Để trống = toàn bộ /data, hoặc chọn thư mục con..." />
+            <button type="button" class="btn" onclick="openFolderPicker('local')">📂 Chọn trên Pi</button>
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label>Bộ nhớ dùng chung đích (Shared Drive)</label>
+          <div class="input-with-btn">
+            <select id="jobSharedDrive" required></select>
+            <button type="button" class="btn" title="Quét từ Google Drive" onclick="scanSharedDrives(true)">🔍</button>
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label>Thư mục đích trên Shared Drive</label>
+          <div class="input-with-btn">
+            <input type="text" id="jobDestPath" placeholder="VD: Pi4-Backups/Media (để trống = gốc)" />
+            <button type="button" class="btn" onclick="openFolderPicker('remote')">☁️ Duyệt</button>
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label>Chế độ Rclone</label>
+          <select id="jobSyncMode">
+            <option value="copy">COPY — Chỉ tải file mới/sửa lên Drive (An toàn nhất)</option>
+            <option value="sync">SYNC — Đồng bộ 1 chiều Pi → Drive (Xóa file thừa trên Drive)</option>
+            <option value="move">MOVE — Tải lên Drive xong xóa file gốc trên Pi</option>
+          </select>
+        </div>
+
+        <div class="form-group">
+          <label>Lịch chạy tự động (Cron)</label>
+          <select id="jobCronPreset" onchange="applyCronPreset()">
+            <option value="">Chạy thủ công (Không đặt lịch)</option>
+            <option value="*/30 * * * *">Mỗi 30 phút (*/30 * * * *)</option>
+            <option value="0 * * * *">Mỗi giờ đúng (0 * * * *)</option>
+            <option value="0 */6 * * *">Mỗi 6 giờ (0 */6 * * *)</option>
+            <option value="0 2 * * *">Hàng ngày lúc 02:00 sáng (0 2 * * *)</option>
+            <option value="custom">Tùy chỉnh biểu thức Cron...</option>
+          </select>
+        </div>
+
+        <div class="form-group full" id="customCronGroup" style="display:none;">
+          <label>Biểu thức Cron 5 trường (Phút Giờ Ngày Tháng Thứ)</label>
+          <input type="text" id="jobCronExpr" placeholder="VD: 15 3 * * *" />
+        </div>
+
+        <div class="form-group">
+          <label>Giới hạn băng thông (--bwlimit)</label>
+          <input type="text" id="jobBwlimit" placeholder="VD: 15M hoặc 08:00,5M 23:00,off" />
+          <span class="hint">Để trống nếu muốn dùng tối đa tốc độ mạng.</span>
+        </div>
+
+        <div class="form-group">
+          <label>Số luồng tải song song &amp; Chunk RAM</label>
+          <div class="input-with-btn">
+            <input type="number" id="jobTransfers" value="4" min="1" max="16" title="Số file tải cùng lúc" />
+            <select id="jobChunkSize" title="Kích thước chunk trên RAM">
+              <option value="16M">Chunk 16M (Siêu nhẹ)</option>
+              <option value="32M" selected>Chunk 32M (Chuẩn Pi 4)</option>
+              <option value="64M">Chunk 64M (Tốc độ cao)</option>
+              <option value="128M">Chunk 128M</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="form-group full">
+          <label>Mẫu loại trừ file (--exclude, cách nhau dấu phẩy hoặc xuống dòng)</label>
+          <input type="text" id="jobExcludes" placeholder="VD: *.tmp, .DS_Store, @eaDir/**, Thumbs.db" />
+        </div>
+
+        <div class="form-group full">
+          <label class="check-row">
+            <input type="checkbox" id="jobEnabled" checked />
+            <span>Kích hoạt lịch chạy tự động cho tác vụ này</span>
+          </label>
+        </div>
+
+        <div class="modal-footer full" style="grid-column: 1 / -1;">
+          <button type="button" class="btn" onclick="closeJobModal()">Hủy</button>
+          <button type="submit" class="btn btn-primary">Lưu tác vụ</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: CHỌN THƯ MỤC TRỰC QUAN -->
+  <div id="folderModal" class="modal-backdrop">
+    <div class="modal" style="max-width: 540px;">
+      <div class="modal-header">
+        <h3 id="folderModalTitle">Chọn thư mục</h3>
+        <button class="btn btn-sm" onclick="closeFolderPicker()">✕</button>
+      </div>
+      <div>
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+          <div class="mono" id="folderCurrentPathText" style="color:#60a5fa;">/</div>
+          <button type="button" id="mkdirRemoteBtn" class="btn btn-sm" style="display:none;" onclick="promptRemoteMkdir()">+ Tạo thư mục mới</button>
+        </div>
+        <div id="folderBrowserList" class="folder-list"></div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn" onclick="closeFolderPicker()">Đóng</button>
+        <button type="button" class="btn btn-primary" onclick="confirmFolderSelection()">Chọn thư mục hiện tại</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: XEM CHI TIẾT LOG -->
+  <div id="logModal" class="modal-backdrop">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 id="logModalTitle">Chi tiết nhật ký đồng bộ</h3>
+        <button class="btn btn-sm" onclick="document.getElementById('logModal').classList.remove('open')">✕</button>
+      </div>
+      <div id="logModalMeta" class="hint" style="margin-bottom:8px;"></div>
+      <div id="logModalContent" class="console-box" style="max-height: 400px;"></div>
+    </div>
+  </div>
+
+  <div id="toastContainer" class="toast-container"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>
