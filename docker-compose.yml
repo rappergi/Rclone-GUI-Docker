@@ -15,18 +15,18 @@ services:
       - CONFIG_DIR=/config
       - DATA_DIR=/data
     volumes:
-      # Thư mục lưu cấu hình, database SQLite, log và các file .json Service Account
+      # Persistent folder for SQLite DB, logs, and Service Account .json files
       - ./config:/config
 
-      # Mount các thư mục dữ liệu trên Raspberry Pi 4 cần đồng bộ lên Google Drive.
-      # MẸO AN TOÀN: Thêm ":ro" (Read-Only) ở cuối nếu bạn chỉ dùng chế độ Copy / Sync (Pi -> Drive)
-      # để đảm bảo dữ liệu gốc trên Pi không bao giờ bị xóa nhầm.
-      # Bỏ ":ro" nếu bạn muốn dùng chế độ Move (tải lên xong xóa file trên Pi).
+      # Mount Raspberry Pi folders to sync to Google Shared Drive.
+      # SAFETY TIP: Keep ":ro" (Read-Only) when using Copy or Sync (Pi -> Drive)
+      # so source files on your Pi can never be modified or deleted by mistake.
+      # Remove ":ro" only if you use Move mode (delete local files after upload).
       - ${PI_DATA_PATH:-./sample_data}:/data:ro
-      # Bạn có thể mount thêm nhiều ổ cứng gắn ngoài (USB/SSD/HDD) vào bên trong /data/... như ví dụ dưới:
+      # You can mount multiple external USB/SSD/HDD drives under /data/...:
       # - /mnt/usb_hdd:/data/usb_hdd:ro
       # - /home/pi/backups:/data/backups:ro
-    # Giới hạn tài nguyên hợp lý cho Raspberry Pi 4 4GB RAM (vẫn đủ thoải mái cho Rclone + Web GUI)
+    # Safe memory cap for Raspberry Pi 4 (4GB RAM)
     deploy:
       resources:
         limits:

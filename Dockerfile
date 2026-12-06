@@ -1,4 +1,4 @@
-# Multi-arch Dockerfile (tương thích native linux/arm64 cho Raspberry Pi 4 & linux/amd64 cho Windows/PC)
+# Multi-arch Dockerfile (native linux/arm64 for Raspberry Pi 4 & linux/amd64 for PC)
 FROM rclone/rclone:latest AS rclone-bin
 
 FROM python:3.12-slim
@@ -10,7 +10,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     DATA_DIR=/data \
     PORT=8080
 
-# Cài đặt các gói hệ thống tối thiểu (ca-certificates bắt buộc cho Google Drive HTTPS, tzdata cho múi giờ Cron)
+# Install minimal system packages (ca-certificates for Google Drive HTTPS, tzdata for Cron timezone)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     tzdata \
@@ -18,7 +18,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && ln -snf /usr/share/zoneinfo/$TZ /etc/localtime && echo $TZ > /etc/timezone \
     && rm -rf /var/lib/apt/lists/*
 
-# Chép binary rclone chính thức đúng kiến trúc CPU (arm64 trên Pi 4 / amd64 trên PC)
+# Copy official rclone binary matching target CPU architecture (arm64 on Pi 4 / amd64 on PC)
 COPY --from=rclone-bin /usr/local/bin/rclone /usr/local/bin/rclone
 
 WORKDIR /app
