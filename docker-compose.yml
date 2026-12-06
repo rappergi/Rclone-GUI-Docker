@@ -18,9 +18,14 @@ services:
       - SA_DAILY_LIMIT_GB=${SA_DAILY_LIMIT_GB:-720}
       - CONFIG_DIR=/config
       - DATA_DIR=/data
+      - HOST_SA_DIR=/host_sa
     volumes:
-      # Persistent folder for SQLite DB, logs, and Service Account .json files
+      # Persistent folder for SQLite DB, logs, and uploaded Service Account .json files
       - ./config:/config
+
+      # Existing folder of Service Account .json files on Raspberry Pi (mounted Read-Only)
+      # Set PI_SA_PATH=/home/rappergi/SA in .env to auto-load all SAs from your Pi
+      - ${PI_SA_PATH:-./sa_host}:/host_sa:ro
 
       # Mount Raspberry Pi folders to sync to Google Shared Drive.
       # SAFETY TIP: Keep ":ro" (Read-Only) when using Copy or Sync (Pi -> Drive)

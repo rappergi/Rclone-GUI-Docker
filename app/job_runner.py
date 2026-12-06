@@ -150,7 +150,7 @@ async def trigger_job_background(job_id: int, trigger_type: str = "manual") -> T
         return False, str(exc), None
 
     if not src_path.exists():
-        return False, f"Thư mục nguồn không tồn tại trên Pi: {src_path}", None
+        return False, f"Đường dẫn nguồn (file hoặc thư mục) không tồn tại trên Pi: {src_path}", None
 
     first_sa = select_best_available_sa()
     if not first_sa:
@@ -207,13 +207,17 @@ async def _execute_job_with_rotation(
     final_error: Optional[str] = None
     start_monotonic = time.monotonic()
 
-    mode = job["sync_mode"] if job["sync_mode"] in ("copy", "sync", "move") else "copy"
+    is_single_file = src_path.is_file()
+    raw_mode = job["sync_mode"] if job["sync_mode"] in ("copy", "sync", "move") else "copy"
+    # Với file đơn lẻ, dùng copy thay cho sync để tránh xóa nhầm các file khác trong thư mục đích trên Drive
+    mode = "copy" if (is_single_file and raw_mode == "sync") else raw_mode
     dest_clean = (job.get("dest_path") or "").strip("/")
     remote_target = f"gdrive:{dest_clean}" if dest_clean else "gdrive:"
 
     state.add_log(
-        f"Khởi chạy Job '{job['name']}' | Chế độ: {mode.upper()}{' (DRY-RUN)' if is_dry_run else ''} | "
-        f"Nguồn: {src_path} -> Shared Drive ({job.get('shared_drive_name') or job['shared_drive_id']})/{dest_clean}"
+        f"Khởi chạy Job '{job['name']}' | Nguồn ({'FILE' if is_single_file else 'THƯ MỤC'}): {src_path} -> "
+        f"Shared Drive ({job.get('shared_drive_name') or job['shared_drive_id']})/{dest_clean} | "
+        f"Chế độ: {mode.upper()}{' (DRY-RUN)' if is_dry_run else ''}"
     )
 
     try:
@@ -275,7 +279,7 @@ async def _execute_job_with_rotation(
                     "-v",
                 ]
 
-                if mode == "move":
+                if mode == "move" and not is_single_file:
                     cmd.append("--delete-empty-src-dirs")
 
                 if is_dry_run:
@@ -285,8 +289,9 @@ async def _execute_job_with_rotation(
                 if bwlimit:
                     cmd.extend(["--bwlimit", bwlimit])
 
+                # Rclone không cho phép cờ --exclude khi nguồn truyền vào là 1 file đơn lẻ
                 raw_excludes = (job.get("exclude_patterns") or "").strip()
-                if raw_excludes:
+                if raw_excludes and not is_single_file:
                     for pat in raw_excludes.replace(",", "\n").splitlines():
                         p = pat.strip()
                         if p:

@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, Generator, List, Optional, Tuple
 
-from app.config import SA_DIR, TMP_CONF_DIR, ensure_directories
+from app.config import TMP_CONF_DIR, ensure_directories, resolve_sa_file_path
 
 
 def get_rclone_binary() -> Optional[str]:
@@ -45,7 +45,7 @@ def temp_gdrive_config(
 ) -> Generator[Path, None, None]:
     """Tạo file cấu hình Rclone cô lập cho từng tác vụ, tự xóa ngay khi hoàn tất."""
     ensure_directories()
-    sa_path = (SA_DIR / sa_filename).resolve()
+    sa_path = resolve_sa_file_path(sa_filename)
     if not sa_path.is_file():
         raise FileNotFoundError(f"Không tìm thấy file Service Account: {sa_filename}")
 

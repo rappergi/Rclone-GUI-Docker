@@ -6,5 +6,6 @@ venv/
 .env
 config/
 sample_data/
+sa_host/
 *.db
 *.sqlite3

@@ -3,9 +3,10 @@ from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
-# Trên Docker dùng /config và /data; khi chạy test trực tiếp trên máy dùng ./config và ./sample_data
+# Trên Docker dùng /config, /data và /host_sa; khi chạy trực tiếp trên máy dùng thư mục cục bộ
 CONFIG_DIR = Path(os.getenv("CONFIG_DIR", str(BASE_DIR / "config"))).resolve()
 DATA_DIR = Path(os.getenv("DATA_DIR", str(BASE_DIR / "sample_data"))).resolve()
+HOST_SA_DIR = Path(os.getenv("HOST_SA_DIR", str(BASE_DIR / "sa_host"))).resolve()
 
 SA_DIR = CONFIG_DIR / "sa"
 TMP_CONF_DIR = CONFIG_DIR / "tmp_conf"
@@ -21,4 +22,25 @@ def ensure_directories() -> None:
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     SA_DIR.mkdir(parents=True, exist_ok=True)
     TMP_CONF_DIR.mkdir(parents=True, exist_ok=True)
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    for ro_dir in (DATA_DIR, HOST_SA_DIR):
+        if not ro_dir.exists():
+            try:
+                ro_dir.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                pass
+
+
+def resolve_sa_file_path(sa_filename: str) -> Path:
+    """Phân giải an toàn đường dẫn file JSON của SA (hỗ trợ cả file upload vào /config/sa và file mount sẵn tại /host_sa)."""
+    if sa_filename.startswith("host:"):
+        rel = sa_filename[5:].strip().lstrip("/\\")
+        base = HOST_SA_DIR.resolve()
+        target = (base / rel).resolve() if rel else base
+    else:
+        rel = sa_filename.strip().lstrip("/\\")
+        base = SA_DIR.resolve()
+        target = (base / rel).resolve() if rel else base
+
+    if target != base and base not in target.parents:
+        raise ValueError("Đường dẫn Service Account không hợp lệ.")
+    return target

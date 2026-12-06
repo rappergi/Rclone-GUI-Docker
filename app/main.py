@@ -24,8 +24,10 @@ from app.config import DATA_DIR, SA_DIR, TZ, ensure_directories
 from app.database import (
     get_all_settings,
     get_db,
+    get_host_sa_dir_info,
     init_db,
     list_service_accounts_with_usage,
+    scan_host_sa_directory,
     select_best_available_sa,
     update_settings,
     utc_now_iso,
@@ -57,6 +59,11 @@ async def lifespan(_: FastAPI):
     global _RCLONE_INFO_CACHE
     ensure_directories()
     init_db()
+    # Tự động quét thư mục Service Account có sẵn trên Pi (/host_sa) ngay khi khởi động
+    try:
+        scan_host_sa_directory(subpath="", recursive=True)
+    except Exception:
+        pass
     _RCLONE_INFO_CACHE = await get_rclone_version()
     start_scheduler()
     yield
@@ -83,6 +90,11 @@ class LoginRequest(BaseModel):
 class SAUpdateRequest(BaseModel):
     name: Optional[str] = None
     enabled: Optional[bool] = None
+
+
+class ScanHostSARequest(BaseModel):
+    subpath: str = ""
+    recursive: bool = True
 
 
 class ManualSharedDriveRequest(BaseModel):
@@ -225,7 +237,23 @@ async def dashboard_summary():
 
 @app.get("/api/service-accounts", dependencies=[Depends(require_auth)])
 async def get_service_accounts():
-    return {"items": list_service_accounts_with_usage()}
+    return {
+        "items": list_service_accounts_with_usage(),
+        "host_dir": get_host_sa_dir_info(),
+    }
+
+
+@app.post("/api/service-accounts/scan-host", dependencies=[Depends(require_auth)])
+async def scan_host_service_accounts(payload: ScanHostSARequest = ScanHostSARequest()):
+    try:
+        res = scan_host_sa_directory(subpath=payload.subpath, recursive=payload.recursive)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {
+        **res,
+        "items": list_service_accounts_with_usage(),
+        "host_dir": get_host_sa_dir_info(),
+    }
 
 
 @app.post("/api/service-accounts/upload", dependencies=[Depends(require_auth)])
@@ -339,10 +367,11 @@ async def delete_service_account(sa_id: int):
         if not row:
             raise HTTPException(status_code=404, detail="Không tìm thấy Service Account.")
         conn.execute("DELETE FROM service_accounts WHERE id = ?", (sa_id,))
-    try:
-        (SA_DIR / row["filename"]).unlink(missing_ok=True)
-    except OSError:
-        pass
+    if not str(row["filename"]).startswith("host:"):
+        try:
+            (SA_DIR / row["filename"]).unlink(missing_ok=True)
+        except OSError:
+            pass
     return {"ok": True}
 
 
@@ -477,24 +506,35 @@ async def browse_local_pi_folders(subpath: str = Query(default="")):
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
-    if not target.exists() or not target.is_dir():
-        raise HTTPException(status_code=404, detail=f"Thư mục không tồn tại: {target}")
-
     base = DATA_DIR.resolve()
+    selected_file_rel: Optional[str] = None
+
+    # Nếu đường dẫn đang trỏ tới 1 file cụ thể, mở thư mục chứa file đó và đánh dấu sẵn file
+    if target.exists() and target.is_file():
+        selected_file_rel = str(target.relative_to(base)).replace("\\", "/")
+        target = target.parent
+
+    if not target.exists() or not target.is_dir():
+        raise HTTPException(status_code=404, detail=f"Đường dẫn không tồn tại: {target}")
+
     rel_current = "" if target == base else str(target.relative_to(base)).replace("\\", "/")
     parent_rel = None if target == base else (
         "" if target.parent == base else str(target.parent.relative_to(base)).replace("\\", "/")
     )
 
     folders = []
-    file_count = 0
+    files = []
     try:
         for entry in sorted(target.iterdir(), key=lambda p: p.name.lower()):
+            rel_entry = str(entry.relative_to(base)).replace("\\", "/")
             if entry.is_dir():
-                rel_entry = str(entry.relative_to(base)).replace("\\", "/")
                 folders.append({"name": entry.name, "path": rel_entry})
             elif entry.is_file():
-                file_count += 1
+                try:
+                    sz = entry.stat().st_size
+                except OSError:
+                    sz = 0
+                files.append({"name": entry.name, "path": rel_entry, "size": sz})
     except PermissionError:
         raise HTTPException(status_code=403, detail="Không có quyền đọc thư mục này trên Pi.")
 
@@ -502,8 +542,10 @@ async def browse_local_pi_folders(subpath: str = Query(default="")):
         "root_mount": str(base),
         "current_path": rel_current,
         "parent_path": parent_rel,
-        "file_count_here": file_count,
+        "selected_file": selected_file_rel,
+        "file_count_here": len(files),
         "folders": folders,
+        "files": files,
     }
 
 
@@ -570,6 +612,11 @@ async def list_jobs():
         jid = int(d["id"])
         d["is_running"] = is_job_running(jid)
         d["next_run_at"] = next_runs.get(jid)
+        try:
+            sp = resolve_local_source_path(d.get("source_path") or "")
+            d["source_is_file"] = sp.is_file()
+        except Exception:
+            d["source_is_file"] = False
         items.append(d)
     return {"items": items}
 

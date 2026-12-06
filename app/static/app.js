@@ -6,6 +6,9 @@ let state = {
   activeJobs: [],
   folderMode: "local",
   folderCurrentPath: "",
+  folderSelectedFile: null,
+  folderLastData: null,
+  hostSaInfo: null,
   pollTimer: null,
 };
 
@@ -311,7 +314,7 @@ function renderJobsTables() {
             (j) => `
           <tr>
             <td><strong>${escapeHtml(j.name)}</strong> <span class="badge badge-muted">${escapeHtml(j.sync_mode.toUpperCase())}</span></td>
-            <td class="mono">/data/${escapeHtml(j.source_path)} → ${escapeHtml(j.shared_drive_name || j.shared_drive_id)}/${escapeHtml(j.dest_path)}</td>
+            <td class="mono">${j.source_is_file ? "📄" : "📁"} /data/${escapeHtml(j.source_path)} → ${escapeHtml(j.shared_drive_name || j.shared_drive_id)}/${escapeHtml(j.dest_path)}</td>
             <td>${j.cron_expr && j.enabled ? formatDateTime(j.next_run_at) : '<span class="hint">Thủ công</span>'}</td>
             <td>${statusBadgeHtml(j.last_status, j.is_running)}</td>
             <td>
@@ -353,7 +356,7 @@ function renderJobsTables() {
               <div class="hint">Chạy gần nhất: ${formatDateTime(j.last_run_at)}</div>
             </td>
             <td class="mono">
-              <div>Pi: /data/${escapeHtml(j.source_path)}</div>
+              <div>${j.source_is_file ? "📄 File" : "📁 Thư mục"}: /data/${escapeHtml(j.source_path)}</div>
               <div style="color:#60a5fa;">Drive: ${escapeHtml(j.shared_drive_name || j.shared_drive_id)}/${escapeHtml(j.dest_path)}</div>
             </td>
             <td>
@@ -535,6 +538,8 @@ document.getElementById("jobForm").addEventListener("submit", async (e) => {
 
 async function openFolderPicker(mode) {
   state.folderMode = mode;
+  state.folderSelectedFile = null;
+  document.getElementById("folderSearchInput").value = "";
   if (mode === "remote") {
     const driveId = document.getElementById("jobSharedDrive").value;
     if (!driveId) {
@@ -546,9 +551,10 @@ async function openFolderPicker(mode) {
     document.getElementById("mkdirRemoteBtn").style.display = "inline-flex";
   } else {
     state.folderCurrentPath = document.getElementById("jobSourcePath").value.trim();
-    document.getElementById("folderModalTitle").textContent = "Chọn thư mục nguồn trên Raspberry Pi (/data)";
+    document.getElementById("folderModalTitle").textContent = "Chọn Thư mục hoặc File trên Raspberry Pi (/data)";
     document.getElementById("mkdirRemoteBtn").style.display = "none";
   }
+  updateFolderPickerFooterUI();
   document.getElementById("folderModal").classList.add("open");
   await loadFolderLevel(state.folderCurrentPath);
 }
@@ -557,14 +563,47 @@ function closeFolderPicker() {
   document.getElementById("folderModal").classList.remove("open");
 }
 
+function updateFolderPickerFooterUI() {
+  const banner = document.getElementById("selectedFileBanner");
+  const bannerText = document.getElementById("selectedFileText");
+  const confirmBtn = document.getElementById("confirmFolderBtn");
+
+  if (state.folderMode === "local" && state.folderSelectedFile) {
+    banner.style.display = "flex";
+    bannerText.textContent = `📄 Đang chọn file: /data/${state.folderSelectedFile}`;
+    confirmBtn.textContent = "Chọn file này";
+  } else {
+    banner.style.display = "none";
+    confirmBtn.textContent = "Chọn cả thư mục hiện tại";
+  }
+}
+
+function selectFileInPicker(filePath, confirmImmediately = false) {
+  state.folderSelectedFile = filePath;
+  updateFolderPickerFooterUI();
+  renderFolderBrowserItems();
+  if (confirmImmediately) {
+    confirmFolderSelection();
+  }
+}
+
+function clearSelectedFileInPicker() {
+  state.folderSelectedFile = null;
+  updateFolderPickerFooterUI();
+  renderFolderBrowserItems();
+}
+
 async function loadFolderLevel(subpath = "") {
   const listEl = document.getElementById("folderBrowserList");
-  listEl.innerHTML = `<div class="empty-state">Đang tải danh sách thư mục...</div>`;
+  listEl.innerHTML = `<div class="empty-state">Đang tải danh sách...</div>`;
+  state.folderSelectedFile = null;
+  document.getElementById("folderSearchInput").value = "";
   try {
     let data;
     if (state.folderMode === "local") {
       data = await api(`/api/fs/local?subpath=${encodeURIComponent(subpath)}`);
       state.folderCurrentPath = data.current_path;
+      state.folderSelectedFile = data.selected_file || null;
       document.getElementById("folderCurrentPathText").textContent = `/data/${data.current_path}`;
     } else {
       const driveId = document.getElementById("jobSharedDrive").value;
@@ -572,27 +611,9 @@ async function loadFolderLevel(subpath = "") {
       state.folderCurrentPath = data.current_path;
       document.getElementById("folderCurrentPathText").textContent = `SharedDrive:/${data.current_path}`;
     }
-
-    let html = "";
-    if (data.parent_path !== null && data.parent_path !== undefined) {
-      html += `<div class="folder-item" onclick="loadFolderLevel('${escapeJsArg(data.parent_path)}')">
-        <span>⬅️ .. (Quay lên thư mục cha)</span>
-      </div>`;
-    }
-    if (!data.folders.length) {
-      html += `<div class="empty-state" style="padding:18px;">Không có thư mục con nào ở đây.</div>`;
-    } else {
-      html += data.folders
-        .map(
-          (f) => `
-          <div class="folder-item" onclick="loadFolderLevel('${escapeJsArg(f.path)}')">
-            <span>📁 ${escapeHtml(f.name)}</span>
-            <span class="hint">Mở →</span>
-          </div>`
-        )
-        .join("");
-    }
-    listEl.innerHTML = html;
+    state.folderLastData = data;
+    updateFolderPickerFooterUI();
+    renderFolderBrowserItems();
   } catch (err) {
     if (subpath) {
       await loadFolderLevel("");
@@ -602,9 +623,62 @@ async function loadFolderLevel(subpath = "") {
   }
 }
 
+function renderFolderBrowserItems() {
+  const listEl = document.getElementById("folderBrowserList");
+  const data = state.folderLastData;
+  if (!data) return;
+
+  const q = (document.getElementById("folderSearchInput").value || "").trim().toLowerCase();
+  const folders = (data.folders || []).filter((f) => !q || f.name.toLowerCase().includes(q));
+  const files = (data.files || []).filter((f) => !q || f.name.toLowerCase().includes(q));
+
+  let html = "";
+  if (data.parent_path !== null && data.parent_path !== undefined) {
+    html += `<div class="folder-item" onclick="loadFolderLevel('${escapeJsArg(data.parent_path)}')">
+      <span>⬅️ .. (Quay lên thư mục cha)</span>
+    </div>`;
+  }
+
+  if (folders.length) {
+    html += `<div class="folder-section-label">Thư mục (${folders.length})</div>`;
+    html += folders
+      .map(
+        (f) => `
+        <div class="folder-item" onclick="loadFolderLevel('${escapeJsArg(f.path)}')">
+          <span>📁 ${escapeHtml(f.name)}</span>
+          <span class="hint">Mở thư mục →</span>
+        </div>`
+      )
+      .join("");
+  }
+
+  if (state.folderMode === "local" && files.length) {
+    html += `<div class="folder-section-label">Tệp tin đơn lẻ (${files.length})</div>`;
+    html += files
+      .map((f) => {
+        const isSel = state.folderSelectedFile === f.path;
+        return `
+        <div class="folder-item ${isSel ? "selected" : ""}" onclick="selectFileInPicker('${escapeJsArg(f.path)}', false)" ondblclick="selectFileInPicker('${escapeJsArg(f.path)}', true)">
+          <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; padding-right:8px;">📄 ${escapeHtml(f.name)}</span>
+          <div style="display:flex; align-items:center; gap:8px; flex-shrink:0;">
+            <span class="hint">${formatBytes(f.size)}</span>
+            <button type="button" class="btn btn-sm btn-primary" onclick="event.stopPropagation(); selectFileInPicker('${escapeJsArg(f.path)}', true)">Chọn file</button>
+          </div>
+        </div>`;
+      })
+      .join("");
+  }
+
+  if (!folders.length && !(state.folderMode === "local" && files.length)) {
+    html += `<div class="empty-state" style="padding:18px;">${q ? "Không tìm thấy mục nào khớp từ khóa." : "Thư mục này đang trống."}</div>`;
+  }
+
+  listEl.innerHTML = html;
+}
+
 function confirmFolderSelection() {
   if (state.folderMode === "local") {
-    document.getElementById("jobSourcePath").value = state.folderCurrentPath;
+    document.getElementById("jobSourcePath").value = state.folderSelectedFile || state.folderCurrentPath;
   } else {
     document.getElementById("jobDestPath").value = state.folderCurrentPath;
   }
@@ -633,7 +707,54 @@ async function promptRemoteMkdir() {
 async function loadServiceAccounts() {
   const res = await api("/api/service-accounts");
   state.serviceAccounts = res.items || [];
+  state.hostSaInfo = res.host_dir || null;
+  renderHostSaControls();
   renderServiceAccounts();
+}
+
+function renderHostSaControls() {
+  const hintEl = document.getElementById("hostSaStatusHint");
+  const sel = document.getElementById("hostSaSubdirSelect");
+  const info = state.hostSaInfo;
+  if (!info || !info.mounted) {
+    hintEl.textContent = "Chưa mount thư mục /host_sa (Cấu hình PI_SA_PATH trong .env)";
+    return;
+  }
+  const subCount = (info.subdirs || []).length;
+  hintEl.textContent = `Đang có ${info.json_count_root} file .json ở thư mục gốc${subCount ? ` và ${subCount} thư mục con` : ""}`;
+
+  const prevVal = sel.value;
+  let opts = `<option value="">/host_sa (Thư mục gốc — ${info.json_count_root} file .json)</option>`;
+  for (const sd of info.subdirs || []) {
+    opts += `<option value="${escapeHtml(sd)}" ${sd === prevVal ? "selected" : ""}>/host_sa/${escapeHtml(sd)}</option>`;
+  }
+  sel.innerHTML = opts;
+}
+
+async function scanHostSaFolder() {
+  const btn = document.getElementById("scanHostSaBtn");
+  const subpath = document.getElementById("hostSaSubdirSelect").value;
+  const recursive = document.getElementById("hostSaRecursive").checked;
+  btn.disabled = true;
+  try {
+    const res = await api("/api/service-accounts/scan-host", {
+      method: "POST",
+      body: { subpath, recursive },
+    });
+    state.serviceAccounts = res.items || [];
+    state.hostSaInfo = res.host_dir || null;
+    renderHostSaControls();
+    renderServiceAccounts();
+    await loadDashboard();
+    showToast(
+      `Quét xong! Nạp mới ${res.imported} SA, cập nhật ${res.updated} SA (bỏ qua ${res.skipped} trùng/khác).`,
+      "success"
+    );
+  } catch (err) {
+    showToast(err.message, "error");
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 function renderServiceAccounts() {
@@ -666,6 +787,7 @@ function renderServiceAccounts() {
             <tr>
               <td>
                 <strong>${escapeHtml(sa.name)}</strong>
+                <span class="badge badge-muted" style="margin-left:5px;">${sa.source === "host" ? "Trên Pi" : "Upload"}</span>
                 <div class="hint">${escapeHtml(sa.project_id)}</div>
               </td>
               <td>

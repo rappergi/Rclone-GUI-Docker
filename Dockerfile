@@ -8,6 +8,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     TZ=Asia/Ho_Chi_Minh \
     CONFIG_DIR=/config \
     DATA_DIR=/data \
+    HOST_SA_DIR=/host_sa \
     PORT=8080
 
 # Install minimal system packages (ca-certificates for Google Drive HTTPS, tzdata for Cron timezone)
@@ -27,7 +28,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
 
-RUN mkdir -p /config/sa /config/logs /data
+RUN mkdir -p /config/sa /config/logs /data /host_sa
 
 EXPOSE 8080
 

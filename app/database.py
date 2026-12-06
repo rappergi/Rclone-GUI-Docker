@@ -1,9 +1,12 @@
+import json
+import re
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Dict, Generator, List, Optional
 
-from app.config import DB_PATH, DEFAULT_SA_DAILY_LIMIT_GB, ensure_directories
+from app.config import DB_PATH, DEFAULT_SA_DAILY_LIMIT_GB, HOST_SA_DIR, ensure_directories
 
 
 def utc_now_iso() -> str:
@@ -246,10 +249,128 @@ def list_service_accounts_with_usage() -> List[Dict[str, Any]]:
         else:
             status = "ready"
         item["status"] = status
+        item["source"] = "host" if str(item["filename"]).startswith("host:") else "upload"
         item["limit_bytes_24h"] = limit_bytes
         item["usage_percent_24h"] = round(min(100.0, (bytes_24h / limit_bytes) * 100.0), 1) if limit_bytes > 0 else 0.0
         result.append(item)
     return result
+
+
+def _natural_sort_key(path_obj: Path) -> List[Any]:
+    parts_key: List[Any] = [len(path_obj.parts)]
+    for seg in path_obj.parts:
+        parts_key.extend(int(tok) if tok.isdigit() else tok.lower() for tok in re.split(r"(\d+)", seg))
+    return parts_key
+
+
+def get_host_sa_dir_info() -> Dict[str, Any]:
+    base = HOST_SA_DIR.resolve()
+    if not base.exists() or not base.is_dir():
+        return {"mounted": False, "path": str(base), "json_count_root": 0, "subdirs": []}
+    subdirs: List[str] = []
+    json_count = 0
+    try:
+        for entry in sorted(base.iterdir(), key=_natural_sort_key):
+            if entry.is_dir() and not entry.name.startswith("."):
+                subdirs.append(entry.name)
+            elif entry.is_file() and entry.suffix.lower() == ".json":
+                json_count += 1
+    except OSError:
+        pass
+    return {
+        "mounted": True,
+        "path": str(base),
+        "json_count_root": json_count,
+        "subdirs": subdirs,
+    }
+
+
+def scan_host_sa_directory(subpath: str = "", recursive: bool = False) -> Dict[str, Any]:
+    """Quét và nạp tự động các file Service Account .json có sẵn trên Raspberry Pi (mount tại /host_sa)."""
+    base = HOST_SA_DIR.resolve()
+    clean_sub = subpath.strip().lstrip("/\\")
+    target = (base / clean_sub).resolve() if clean_sub else base
+    if target != base and base not in target.parents:
+        raise ValueError("Thư mục con không hợp lệ.")
+    if not target.exists() or not target.is_dir():
+        return {"imported": 0, "updated": 0, "skipped": 0, "errors": []}
+
+    iterator = target.rglob("*.json") if recursive else target.glob("*.json")
+    json_files = sorted([p for p in iterator if p.is_file()], key=_natural_sort_key)
+
+    imported = 0
+    updated = 0
+    skipped = 0
+    errors: List[str] = []
+    now = utc_now_iso()
+
+    with get_db() as conn:
+        existing_rows = conn.execute("SELECT id, filename, client_email FROM service_accounts").fetchall()
+        by_email = {r["client_email"]: dict(r) for r in existing_rows}
+        seen_emails_this_scan: set[str] = set()
+
+        for jf in json_files:
+            rel_posix = str(jf.relative_to(base)).replace("\\", "/")
+            try:
+                if jf.stat().st_size > 512 * 1024:
+                    skipped += 1
+                    continue
+                data = json.loads(jf.read_text(encoding="utf-8"))
+            except Exception:
+                errors.append(f"{rel_posix}: File JSON lỗi định dạng.")
+                continue
+
+            if data.get("type") != "service_account" or not data.get("client_email") or not data.get("private_key"):
+                skipped += 1
+                continue
+
+            client_email = str(data["client_email"]).strip()
+            if client_email in seen_emails_this_scan:
+                skipped += 1
+                continue
+            seen_emails_this_scan.add(client_email)
+            project_id = str(data.get("project_id") or "").strip()
+            private_key_id = str(data.get("private_key_id") or "").strip()
+            host_ref = f"host:{rel_posix}"
+            display_name = jf.stem if "/" not in rel_posix else rel_posix[:-5]
+
+            existing = by_email.get(client_email)
+            if existing:
+                # Nếu trước đó đã là host SA thì cập nhật lại đường dẫn/metadata mới nhất
+                if str(existing["filename"]).startswith("host:"):
+                    conn.execute(
+                        """
+                        UPDATE service_accounts
+                        SET filename = ?, name = ?, project_id = ?, private_key_id = ?
+                        WHERE id = ?
+                        """,
+                        (host_ref, display_name, project_id, private_key_id, existing["id"]),
+                    )
+                    updated += 1
+                else:
+                    skipped += 1
+            else:
+                cur = conn.execute(
+                    """
+                    INSERT INTO service_accounts
+                        (filename, name, client_email, project_id, private_key_id, enabled, created_at)
+                    VALUES (?, ?, ?, ?, ?, 1, ?)
+                    """,
+                    (host_ref, display_name, client_email, project_id, private_key_id, now),
+                )
+                by_email[client_email] = {
+                    "id": cur.lastrowid,
+                    "filename": host_ref,
+                    "client_email": client_email,
+                }
+                imported += 1
+
+    return {
+        "imported": imported,
+        "updated": updated,
+        "skipped": skipped,
+        "errors": errors[:10],
+    }
 
 
 def select_best_available_sa(exclude_ids: Optional[set[int]] = None) -> Optional[Dict[str, Any]]:
