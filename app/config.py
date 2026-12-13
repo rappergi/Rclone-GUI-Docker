@@ -1,4 +1,5 @@
 import os
+import tempfile
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -31,8 +32,14 @@ DATA_DIR = Path(os.getenv("DATA_DIR", str(BASE_DIR / "sample_data"))).resolve()
 HOST_SA_DIR = Path(os.getenv("HOST_SA_DIR", str(BASE_DIR / "sa_host"))).resolve()
 
 SA_DIR = CONFIG_DIR / "sa"
-TMP_CONF_DIR = CONFIG_DIR / "tmp_conf"
 DB_PATH = CONFIG_DIR / "rclone_gui.db"
+
+# Ưu tiên lưu file rclone.conf tạm trên RAM Disk (/dev/shm) của Linux/Docker để bảo vệ 100% thẻ nhớ SD trên Raspberry Pi
+_SHM_PATH = Path("/dev/shm")
+if _SHM_PATH.is_dir() and os.access(_SHM_PATH, os.W_OK):
+    TMP_CONF_DIR = (_SHM_PATH / "rclone_pi_gui_conf").resolve()
+else:
+    TMP_CONF_DIR = (Path(tempfile.gettempdir()) / "rclone_pi_gui_conf").resolve()
 
 APP_PASSWORD = os.getenv("APP_PASSWORD", "").strip()
 SECRET_KEY = os.getenv("SECRET_KEY", "rclone-pi4-default-secret-key").strip()

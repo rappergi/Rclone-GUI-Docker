@@ -14,20 +14,26 @@ from pydantic import BaseModel, Field
 from app.auth import (
     COOKIE_MAX_AGE_SECONDS,
     COOKIE_NAME,
+    check_login_rate_limit,
+    clear_login_failures,
     create_session_token,
+    get_client_ip,
     get_session_timeout_minutes,
     inspect_session_token,
     is_auth_enabled,
+    record_login_failure,
     require_auth,
+    revoke_session_token,
     verify_password,
 )
-from app.config import DATA_DIR, SA_DIR, TZ, ensure_directories
+from app.config import DATA_DIR, SA_DIR, TMP_CONF_DIR, TZ, ensure_directories
 from app.database import (
     get_all_settings,
     get_db,
     get_host_sa_dir_info,
     init_db,
     list_service_accounts_with_usage,
+    prune_job_runs_history,
     scan_host_sa_directory,
     select_best_available_sa,
     update_settings,
@@ -43,11 +49,13 @@ from app.job_runner import (
 from app.rclone_engine import (
     create_remote_directory,
     get_rclone_version,
+    get_shared_drive_stats,
     list_remote_directories,
     scan_shared_drives,
     verify_sa_access,
 )
 from app.scheduler import get_next_run_map, reload_schedules, start_scheduler, stop_scheduler, validate_cron_expression
+from app.system_health import get_pi_system_health
 from app.telegram import send_telegram_raw
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -128,6 +136,8 @@ class SyncJobPayload(BaseModel):
     bwlimit: str = ""
     transfers: int = Field(default=4, ge=1, le=16)
     chunk_size: str = "32M"
+    tpslimit: int = Field(default=0, ge=0, le=50)
+    fast_list: bool = False
     exclude_patterns: str = ""
 
 
@@ -139,8 +149,11 @@ class SettingsPayload(BaseModel):
     sa_daily_limit_gb: float = Field(default=720.0, ge=1.0, le=750.0)
     sa_cooldown_hours: float = Field(default=24.0, ge=1.0, le=72.0)
     session_timeout_minutes: int = Field(default=30, ge=1, le=43200)
+    max_concurrent_jobs: int = Field(default=2, ge=1, le=8)
+    max_history_runs: int = Field(default=200, ge=20, le=5000)
     telegram_enabled: bool = False
     telegram_bot_token: str = ""
+    clear_telegram_token: bool = False
     telegram_chat_id: str = ""
     notify_on_success: bool = True
     notify_on_rotation: bool = True
@@ -148,7 +161,7 @@ class SettingsPayload(BaseModel):
 
 
 class TelegramTestRequest(BaseModel):
-    bot_token: str
+    bot_token: str = ""
     chat_id: str
 
 
@@ -180,9 +193,25 @@ async def auth_status(request: Request):
 
 
 @app.post("/api/auth/login")
-async def login(payload: LoginRequest, response: Response):
+async def login(payload: LoginRequest, request: Request, response: Response):
+    client_ip = get_client_ip(request)
+    allowed, wait_sec = check_login_rate_limit(client_ip)
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Tạm khóa đăng nhập do nhập sai nhiều lần. Vui lòng thử lại sau {wait_sec} giây.",
+        )
+
     if not verify_password(payload.password):
+        lock_sec = record_login_failure(client_ip)
+        if lock_sec:
+            raise HTTPException(
+                status_code=429,
+                detail=f"Nhập sai mật khẩu quá 5 lần. Tạm khóa IP trong {lock_sec // 60} phút.",
+            )
         raise HTTPException(status_code=401, detail="Mật khẩu không chính xác.")
+
+    clear_login_failures(client_ip)
     token = create_session_token()
     response.set_cookie(
         key=COOKIE_NAME,
@@ -201,7 +230,8 @@ async def login(payload: LoginRequest, response: Response):
 
 
 @app.post("/api/auth/logout")
-async def logout(response: Response):
+async def logout(request: Request, response: Response):
+    revoke_session_token(request.cookies.get(COOKIE_NAME))
     response.delete_cookie(COOKIE_NAME)
     return {"ok": True}
 
@@ -233,6 +263,8 @@ async def dashboard_summary():
         "rclone": _RCLONE_INFO_CACHE,
         "timezone": TZ,
         "data_dir": str(DATA_DIR),
+        "tmp_conf_in_ram": str(TMP_CONF_DIR).startswith("/dev/shm"),
+        "system_health": get_pi_system_health(),
         "sa_summary": {
             "total": len(accounts),
             "ready": ready_count,
@@ -512,6 +544,42 @@ async def verify_sa_pool_on_shared_drive(drive_id: str):
     }
 
 
+@app.post("/api/shared-drives/{drive_id}/stats", dependencies=[Depends(require_auth)])
+async def check_shared_drive_capacity_stats(drive_id: str):
+    """Đếm tổng dung lượng và số lượng file trên Shared Drive (so với trần 400.000 mục của Google)."""
+    sa = select_best_available_sa()
+    if not sa:
+        accounts = [a for a in list_service_accounts_with_usage() if a["enabled"]]
+        sa = accounts[0] if accounts else None
+    if not sa:
+        raise HTTPException(status_code=400, detail="Chưa có Service Account nào khả dụng.")
+
+    ok, stats, msg = await get_shared_drive_stats(sa["filename"], drive_id)
+    if not ok:
+        raise HTTPException(status_code=400, detail=msg)
+
+    now = utc_now_iso()
+    with get_db() as conn:
+        conn.execute(
+            """
+            UPDATE shared_drives
+            SET last_files_count = ?, last_bytes_total = ?, stats_checked_at = ?
+            WHERE id = ?
+            """,
+            (stats["count"], stats["bytes"], now, drive_id),
+        )
+
+    limit_items = 400_000
+    return {
+        "drive_id": drive_id,
+        "files_count": stats["count"],
+        "bytes_total": stats["bytes"],
+        "limit_items": limit_items,
+        "items_percent": round(min(100.0, (stats["count"] / limit_items) * 100.0), 2),
+        "checked_at": now,
+    }
+
+
 # -------------------- Visual Folder Browser --------------------
 
 
@@ -697,8 +765,8 @@ async def create_job(payload: SyncJobPayload):
                 name, job_type, src_shared_drive_id, src_shared_drive_name,
                 source_path, source_is_file, shared_drive_id, shared_drive_name, dest_path,
                 sync_mode, cron_expr, enabled, bwlimit, transfers, chunk_size,
-                exclude_patterns, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                tpslimit, fast_list, exclude_patterns, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 payload.name.strip(),
@@ -716,6 +784,8 @@ async def create_job(payload: SyncJobPayload):
                 payload.bwlimit.strip(),
                 payload.transfers,
                 payload.chunk_size.strip() or "32M",
+                payload.tpslimit,
+                1 if payload.fast_list else 0,
                 payload.exclude_patterns.strip(),
                 now,
             ),
@@ -747,7 +817,7 @@ async def update_job(job_id: int, payload: SyncJobPayload):
             SET name = ?, job_type = ?, src_shared_drive_id = ?, src_shared_drive_name = ?,
                 source_path = ?, source_is_file = ?, shared_drive_id = ?, shared_drive_name = ?,
                 dest_path = ?, sync_mode = ?, cron_expr = ?, enabled = ?, bwlimit = ?,
-                transfers = ?, chunk_size = ?, exclude_patterns = ?
+                transfers = ?, chunk_size = ?, tpslimit = ?, fast_list = ?, exclude_patterns = ?
             WHERE id = ?
             """,
             (
@@ -766,6 +836,8 @@ async def update_job(job_id: int, payload: SyncJobPayload):
                 payload.bwlimit.strip(),
                 payload.transfers,
                 payload.chunk_size.strip() or "32M",
+                payload.tpslimit,
+                1 if payload.fast_list else 0,
                 payload.exclude_patterns.strip(),
                 job_id,
             ),
@@ -803,7 +875,10 @@ async def stop_job_now(job_id: int):
 
 @app.get("/api/jobs/active", dependencies=[Depends(require_auth)])
 async def active_jobs_live():
-    return {"items": get_active_jobs_snapshot()}
+    return {
+        "items": get_active_jobs_snapshot(),
+        "system_health": get_pi_system_health(),
+    }
 
 
 # -------------------- Run History & Logs --------------------
@@ -862,22 +937,37 @@ async def get_run_detail(run_id: int):
 @app.delete("/api/runs", dependencies=[Depends(require_auth)])
 async def clear_completed_runs():
     with get_db() as conn:
-        conn.execute("DELETE FROM job_runs WHERE status != 'running'")
+        conn.execute("DELETE FROM job_runs WHERE status NOT IN ('running', 'queued')")
     return {"ok": True}
 
 
 # -------------------- Settings & Telegram --------------------
 
 
+def _mask_bot_token(token: str) -> str:
+    tok = token.strip()
+    if not tok:
+        return ""
+    if ":" in tok:
+        prefix, secret = tok.split(":", 1)
+        tail = secret[-4:] if len(secret) > 4 else ""
+        return f"{prefix}:******{tail}"
+    return "******"
+
+
 @app.get("/api/settings", dependencies=[Depends(require_auth)])
 async def get_settings_api():
     s = get_all_settings()
+    raw_token = s.get("telegram_bot_token", "").strip()
     return {
         "sa_daily_limit_gb": float(s.get("sa_daily_limit_gb", "720")),
         "sa_cooldown_hours": float(s.get("sa_cooldown_hours", "24")),
         "session_timeout_minutes": get_session_timeout_minutes(),
+        "max_concurrent_jobs": int(float(s.get("max_concurrent_jobs", "2"))),
+        "max_history_runs": int(float(s.get("max_history_runs", "200"))),
         "telegram_enabled": s.get("telegram_enabled") == "1",
-        "telegram_bot_token": s.get("telegram_bot_token", ""),
+        "has_telegram_token": bool(raw_token),
+        "telegram_bot_token_masked": _mask_bot_token(raw_token),
         "telegram_chat_id": s.get("telegram_chat_id", ""),
         "notify_on_success": s.get("notify_on_success") == "1",
         "notify_on_rotation": s.get("notify_on_rotation") == "1",
@@ -887,26 +977,39 @@ async def get_settings_api():
 
 @app.put("/api/settings", dependencies=[Depends(require_auth)])
 async def save_settings_api(payload: SettingsPayload):
+    current = get_all_settings()
+    existing_token = current.get("telegram_bot_token", "").strip()
+    if payload.clear_telegram_token:
+        new_token = ""
+    elif payload.telegram_bot_token.strip():
+        new_token = payload.telegram_bot_token.strip()
+    else:
+        new_token = existing_token
+
     update_settings(
         {
             "sa_daily_limit_gb": str(payload.sa_daily_limit_gb),
             "sa_cooldown_hours": str(payload.sa_cooldown_hours),
             "session_timeout_minutes": str(payload.session_timeout_minutes),
+            "max_concurrent_jobs": str(payload.max_concurrent_jobs),
+            "max_history_runs": str(payload.max_history_runs),
             "telegram_enabled": "1" if payload.telegram_enabled else "0",
-            "telegram_bot_token": payload.telegram_bot_token.strip(),
+            "telegram_bot_token": new_token,
             "telegram_chat_id": payload.telegram_chat_id.strip(),
             "notify_on_success": "1" if payload.notify_on_success else "0",
             "notify_on_rotation": "1" if payload.notify_on_rotation else "0",
             "notify_on_error": "1" if payload.notify_on_error else "0",
         }
     )
+    prune_job_runs_history()
     return {"ok": True, "session_timeout_minutes": payload.session_timeout_minutes}
 
 
 @app.post("/api/settings/test-telegram", dependencies=[Depends(require_auth)])
 async def test_telegram_api(payload: TelegramTestRequest):
+    token_to_use = payload.bot_token.strip() or get_all_settings().get("telegram_bot_token", "").strip()
     ok, msg = await send_telegram_raw(
-        payload.bot_token,
+        token_to_use,
         payload.chat_id,
         "<b>🚀 [Pi4 Rclone GUI] Kết nối thành công!</b>\n"
         "• Raspberry Pi 4 đã sẵn sàng gửi báo cáo đồng bộ Google Shared Drive và trạng thái xoay vòng Service Account.",

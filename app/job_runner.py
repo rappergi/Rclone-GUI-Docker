@@ -4,7 +4,7 @@ import logging
 import time
 from collections import deque
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
@@ -13,6 +13,7 @@ from app.database import (
     get_all_settings,
     get_db,
     mark_sa_cooldown,
+    prune_job_runs_history,
     record_sa_usage,
     select_best_available_sa,
     utc_now_iso,
@@ -33,6 +34,12 @@ QUOTA_KEYWORDS = (
     "quota exceeded",
 )
 
+MAX_TRANSFER_KEYWORDS = (
+    "max transfer limit",
+    "max-transfer",
+    "exceeded --max-transfer",
+)
+
 
 @dataclass
 class LiveJobState:
@@ -43,6 +50,7 @@ class LiveJobState:
     trigger_type: str
     started_at: str
     job_type: str = "local_to_drive"
+    phase: str = "running"  # 'queued' | 'running'
     current_sa_id: int = 0
     current_sa_email: str = ""
     sa_rotations: int = 0
@@ -73,6 +81,7 @@ class LiveJobState:
             "job_id": self.job_id,
             "job_name": self.job_name,
             "job_type": self.job_type,
+            "phase": self.phase,
             "sync_mode": self.sync_mode,
             "trigger_type": self.trigger_type,
             "started_at": self.started_at,
@@ -91,8 +100,11 @@ class LiveJobState:
         }
 
 
-# Lưu các job đang chạy theo job_id
+# Lưu các job đang chạy hoặc xếp hàng chờ theo job_id
 ACTIVE_JOBS: Dict[int, LiveJobState] = {}
+# Khóa bảo vệ cấp phát slot chạy đồng thời & khóa riêng từng Service Account không bị 2 Job dùng trùng
+_ALLOC_LOCK = asyncio.Lock()
+RESERVED_SA_IDS: set[int] = set()
 
 
 def is_job_running(job_id: int) -> bool:
@@ -101,6 +113,18 @@ def is_job_running(job_id: int) -> bool:
 
 def get_active_jobs_snapshot() -> List[Dict[str, Any]]:
     return [state.to_dict() for state in ACTIVE_JOBS.values()]
+
+
+def _get_max_concurrent_jobs() -> int:
+    settings = get_all_settings()
+    try:
+        return max(1, min(8, int(float(settings.get("max_concurrent_jobs", "2")))))
+    except ValueError:
+        return 2
+
+
+def _count_running_phase_jobs() -> int:
+    return sum(1 for st in ACTIVE_JOBS.values() if st.phase == "running")
 
 
 async def cancel_running_job(job_id: int) -> bool:
@@ -121,7 +145,6 @@ def resolve_local_source_path(rel_or_subpath: str) -> Path:
     clean = rel_or_subpath.strip().lstrip("/\\")
     base = DATA_DIR.resolve()
     target = (base / clean).resolve() if clean else base
-    # Đảm bảo không thoát khỏi thư mục DATA_DIR (chống path traversal)
     if target != base and base not in target.parents:
         raise ValueError("Đường dẫn nguồn không hợp lệ (nằm ngoài DATA_DIR).")
     return target
@@ -132,9 +155,16 @@ def _looks_like_quota_error(text: str) -> bool:
     return any(kw in low for kw in QUOTA_KEYWORDS)
 
 
+def _looks_like_soft_cutoff(return_code: int, text: str) -> bool:
+    if return_code == 8:
+        return True
+    low = text.lower()
+    return any(kw in low for kw in MAX_TRANSFER_KEYWORDS)
+
+
 async def trigger_job_background(job_id: int, trigger_type: str = "manual") -> Tuple[bool, str, Optional[int]]:
     if is_job_running(job_id):
-        return False, "Job này hiện đang chạy, vui lòng đợi hoặc dừng trước khi chạy lại.", None
+        return False, "Job này hiện đang chạy hoặc đang xếp hàng chờ.", None
 
     binary = get_rclone_binary()
     if not binary:
@@ -174,33 +204,92 @@ async def trigger_job_background(job_id: int, trigger_type: str = "manual") -> T
         )
 
     started_at = utc_now_iso()
-    with get_db() as conn:
-        cur = conn.execute(
-            """
-            INSERT INTO job_runs (job_id, job_name, trigger_type, status, started_at)
-            VALUES (?, ?, ?, 'running', ?)
-            """,
-            (job_id, job["name"], trigger_type, started_at),
-        )
-        run_id = int(cur.lastrowid)
-        conn.execute(
-            "UPDATE sync_jobs SET last_run_at = ?, last_status = 'running' WHERE id = ?",
-            (started_at, job_id),
-        )
+    async with _ALLOC_LOCK:
+        max_conc = _get_max_concurrent_jobs()
+        initial_phase = "running" if _count_running_phase_jobs() < max_conc else "queued"
 
-    state = LiveJobState(
-        run_id=run_id,
-        job_id=job_id,
-        job_name=job["name"],
-        sync_mode=job["sync_mode"],
-        trigger_type=trigger_type,
-        started_at=started_at,
-        job_type=job_type,
-    )
-    ACTIVE_JOBS[job_id] = state
+        with get_db() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO job_runs (job_id, job_name, trigger_type, status, started_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (job_id, job["name"], trigger_type, initial_phase, started_at),
+            )
+            run_id = int(cur.lastrowid)
+            conn.execute(
+                "UPDATE sync_jobs SET last_run_at = ?, last_status = ? WHERE id = ?",
+                (started_at, initial_phase, job_id),
+            )
+
+        state = LiveJobState(
+            run_id=run_id,
+            job_id=job_id,
+            job_name=job["name"],
+            sync_mode=job["sync_mode"],
+            trigger_type=trigger_type,
+            started_at=started_at,
+            job_type=job_type,
+            phase=initial_phase,
+        )
+        ACTIVE_JOBS[job_id] = state
 
     asyncio.create_task(_execute_job_with_rotation(job, state, src_path))
-    return True, "Đã bắt đầu thực thi Job.", run_id
+    msg = (
+        "Đã xếp vào hàng đợi chờ slot chạy."
+        if initial_phase == "queued"
+        else "Đã bắt đầu thực thi Job."
+    )
+    return True, msg, run_id
+
+
+async def _wait_for_execution_slot(job_id: int, state: LiveJobState) -> bool:
+    """Đợi đến khi số Job đang chạy < max_concurrent_jobs; trả về False nếu bị hủy trong lúc chờ."""
+    if state.phase == "running":
+        return True
+
+    state.add_log(
+        f"Đang xếp hàng chờ đến lượt chạy (Giới hạn tối đa {_get_max_concurrent_jobs()} tiến trình đồng thời trên Pi 4)..."
+    )
+    while not state.cancel_requested:
+        async with _ALLOC_LOCK:
+            if _count_running_phase_jobs() < _get_max_concurrent_jobs():
+                state.phase = "running"
+                with get_db() as conn:
+                    conn.execute("UPDATE job_runs SET status = 'running' WHERE id = ?", (state.run_id,))
+                    conn.execute("UPDATE sync_jobs SET last_status = 'running' WHERE id = ?", (job_id,))
+                return True
+        await asyncio.sleep(1.2)
+    return False
+
+
+async def _acquire_next_sa(
+    tried_sa_ids: set[int],
+    state: LiveJobState,
+) -> Tuple[Optional[Dict[str, Any]], bool]:
+    """
+    Chọn và khóa tạm 1 Service Account chưa bị Job khác chiếm giữ.
+    Trả về (sa_dict, all_exhausted).
+    """
+    logged_waiting = False
+    while not state.cancel_requested:
+        async with _ALLOC_LOCK:
+            candidate = select_best_available_sa(exclude_ids=tried_sa_ids | RESERVED_SA_IDS)
+            if candidate:
+                RESERVED_SA_IDS.add(int(candidate["id"]))
+                return candidate, False
+
+            # Kiểm tra xem còn SA nào hợp lệ nhưng đang bận ở Job song song khác không
+            any_if_unreserved = select_best_available_sa(exclude_ids=tried_sa_ids)
+            if not any_if_unreserved:
+                return None, True
+
+        if not logged_waiting:
+            state.add_log("Các Service Account khả dụng hiện đang bận ở tiến trình khác, đang chờ SA rảnh...")
+            logged_waiting = True
+        await asyncio.sleep(2.5)
+
+    return None, False
 
 
 async def _execute_job_with_rotation(
@@ -210,10 +299,6 @@ async def _execute_job_with_rotation(
 ) -> None:
     job_id = int(job["id"])
     binary = get_rclone_binary() or "rclone"
-    settings = get_all_settings()
-    cooldown_hours = float(settings.get("sa_cooldown_hours", "24") or 24.0)
-    limit_gb = float(settings.get("sa_daily_limit_gb", "720") or 720.0)
-    limit_bytes = int(limit_gb * (1024**3))
     is_dry_run = state.trigger_type == "dry_run"
 
     tried_sa_ids: set[int] = set()
@@ -234,22 +319,39 @@ async def _execute_job_with_rotation(
         src_display = str(src_path)
 
     raw_mode = job["sync_mode"] if job["sync_mode"] in ("copy", "sync", "move") else "copy"
-    # Với file đơn lẻ, dùng copy thay cho sync để tránh xóa nhầm các file khác trong thư mục đích trên Drive
     mode = "copy" if (is_single_file and raw_mode == "sync") else raw_mode
     dest_clean = (job.get("dest_path") or "").strip("/")
     remote_target = f"gdrive:{dest_clean}" if dest_clean else "gdrive:"
 
-    state.add_log(
-        f"Khởi chạy Job '{job['name']}' [{'SERVER-SIDE CLONE' if is_drive_to_drive else 'PI -> DRIVE'}] | "
-        f"Nguồn ({'FILE' if is_single_file else 'THƯ MỤC'}): {src_display} -> "
-        f"Shared Drive ({job.get('shared_drive_name') or job['shared_drive_id']})/{dest_clean} | "
-        f"Chế độ: {mode.upper()}{' (DRY-RUN)' if is_dry_run else ''}"
-    )
-
     try:
+        got_slot = await _wait_for_execution_slot(job_id, state)
+        if not got_slot or state.cancel_requested:
+            final_status = "cancelled"
+            final_error = "Đã hủy trong lúc chờ hàng đợi."
+            state.add_log(final_error)
+            return
+
+        start_monotonic = time.monotonic()
+        settings = get_all_settings()
+        cooldown_hours = float(settings.get("sa_cooldown_hours", "24") or 24.0)
+        limit_gb = float(settings.get("sa_daily_limit_gb", "720") or 720.0)
+        limit_bytes = int(limit_gb * (1024**3))
+
+        state.add_log(
+            f"Khởi chạy Job '{job['name']}' [{'SERVER-SIDE CLONE' if is_drive_to_drive else 'PI -> DRIVE'}] | "
+            f"Nguồn ({'FILE' if is_single_file else 'THƯ MỤC'}): {src_display} -> "
+            f"Shared Drive ({job.get('shared_drive_name') or job['shared_drive_id']})/{dest_clean} | "
+            f"Chế độ: {mode.upper()}{' (DRY-RUN)' if is_dry_run else ''}"
+        )
+
         while not state.cancel_requested:
-            sa = select_best_available_sa(exclude_ids=tried_sa_ids)
-            if not sa:
+            sa, all_exhausted = await _acquire_next_sa(tried_sa_ids, state)
+            if state.cancel_requested:
+                final_status = "cancelled"
+                final_error = "Đã dừng theo yêu cầu người dùng."
+                break
+
+            if not sa or all_exhausted:
                 final_status = "quota_exhausted"
                 final_error = "Đã sử dụng hết toàn bộ Service Account khả dụng trong danh sách."
                 state.add_log(f"DỪNG: {final_error}")
@@ -258,7 +360,7 @@ async def _execute_job_with_rotation(
                     f"Cạn kiệt Service Account - {job['name']}",
                     [
                         final_error,
-                        f"Đã tải lên được: {format_bytes(state.completed_attempts_bytes)}",
+                        f"Đã truyền tải được: {format_bytes(state.completed_attempts_bytes)}",
                         f"Số lần xoay vòng SA: {state.sa_rotations}",
                     ],
                 )
@@ -276,159 +378,165 @@ async def _execute_job_with_rotation(
 
             state.current_attempt_bytes = 0
             state.current_attempt_files = 0
+            remaining_bytes = max(1024 * 1024, limit_bytes - sa_prior_24h)
+            remaining_mb = max(1, remaining_bytes // (1024 * 1024))
+
             state.add_log(
-                f"Sử dụng Service Account: {sa_email} (Đã dùng 24h: {format_bytes(sa_prior_24h)} / {limit_gb:.0f} GB)"
+                f"Khóa & sử dụng SA: {sa_email} (Đã dùng 24h: {format_bytes(sa_prior_24h)} / {limit_gb:.0f} GB | "
+                f"Ngân sách lượt này: {format_bytes(remaining_bytes)} ở chế độ soft-cutoff)"
             )
 
-            proactive_rotated = False
             quota_hit_detected = False
             stderr_error_lines: Deque[str] = deque(maxlen=40)
+            return_code = 1
 
-            with temp_gdrive_config(
-                sa["filename"],
-                shared_drive_id=job["shared_drive_id"],
-                src_shared_drive_id=job.get("src_shared_drive_id") if is_drive_to_drive else None,
-            ) as conf_path:
-                cmd: List[str] = [
-                    binary,
-                    mode,
-                    source_arg,
-                    remote_target,
-                    "--config",
-                    str(conf_path),
-                    "--drive-stop-on-upload-limit",
-                    "--drive-server-side-across-configs",
-                    "--drive-chunk-size",
-                    (job.get("chunk_size") or "32M").strip(),
-                    "--transfers",
-                    str(max(1, min(16, int(job.get("transfers") or 4)))),
-                    "--checkers",
-                    "8",
-                    "--stats",
-                    "1500ms",
-                    "--use-json-log",
-                    "-v",
-                ]
+            try:
+                with temp_gdrive_config(
+                    sa["filename"],
+                    shared_drive_id=job["shared_drive_id"],
+                    src_shared_drive_id=job.get("src_shared_drive_id") if is_drive_to_drive else None,
+                ) as conf_path:
+                    cmd: List[str] = [
+                        binary,
+                        mode,
+                        source_arg,
+                        remote_target,
+                        "--config",
+                        str(conf_path),
+                        "--drive-stop-on-upload-limit",
+                        "--drive-server-side-across-configs",
+                        "--drive-chunk-size",
+                        (job.get("chunk_size") or "32M").strip(),
+                        "--transfers",
+                        str(max(1, min(16, int(job.get("transfers") or 4)))),
+                        "--checkers",
+                        "8",
+                        "--stats",
+                        "1500ms",
+                        "--use-json-log",
+                        "-v",
+                    ]
 
-                if mode == "move" and not is_single_file and not is_drive_to_drive:
-                    cmd.append("--delete-empty-src-dirs")
+                    # Soft-cutoff: Khi đạt ngưỡng an toàn 720GB, ngừng mở file mới nhưng tải nốt file đang dở tới 100%
+                    if not is_dry_run:
+                        cmd.extend(["--max-transfer", f"{remaining_mb}M", "--cutoff-mode", "soft"])
 
-                if is_dry_run:
-                    cmd.append("--dry-run")
+                    tpslimit = int(job.get("tpslimit") or 0)
+                    if tpslimit > 0:
+                        cmd.extend(["--tpslimit", str(tpslimit), "--tpslimit-burst", str(max(8, tpslimit))])
 
-                bwlimit = (job.get("bwlimit") or "").strip()
-                if bwlimit and not is_drive_to_drive:
-                    cmd.extend(["--bwlimit", bwlimit])
+                    if bool(job.get("fast_list")) and not is_single_file:
+                        cmd.append("--fast-list")
 
-                # Rclone không cho phép cờ --exclude khi nguồn truyền vào là 1 file đơn lẻ
-                raw_excludes = (job.get("exclude_patterns") or "").strip()
-                if raw_excludes and not is_single_file:
-                    for pat in raw_excludes.replace(",", "\n").splitlines():
-                        p = pat.strip()
-                        if p:
-                            cmd.extend(["--exclude", p])
+                    if mode == "move" and not is_single_file and not is_drive_to_drive:
+                        cmd.append("--delete-empty-src-dirs")
 
-                proc = await asyncio.create_subprocess_exec(
-                    *cmd,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                )
-                state.process = proc
+                    if is_dry_run:
+                        cmd.append("--dry-run")
 
-                assert proc.stderr is not None
-                while True:
-                    line_bytes = await proc.stderr.readline()
-                    if not line_bytes:
-                        break
-                    line_str = line_bytes.decode("utf-8", errors="replace").strip()
-                    if not line_str:
-                        continue
+                    bwlimit = (job.get("bwlimit") or "").strip()
+                    if bwlimit and not is_drive_to_drive:
+                        cmd.extend(["--bwlimit", bwlimit])
 
-                    try:
-                        entry = json.loads(line_str)
-                    except json.JSONDecodeError:
-                        stderr_error_lines.append(line_str)
-                        if _looks_like_quota_error(line_str):
-                            quota_hit_detected = True
-                        continue
+                    raw_excludes = (job.get("exclude_patterns") or "").strip()
+                    if raw_excludes and not is_single_file:
+                        for pat in raw_excludes.replace(",", "\n").splitlines():
+                            p = pat.strip()
+                            if p:
+                                cmd.extend(["--exclude", p])
 
-                    msg = str(entry.get("msg") or "")
-                    level = str(entry.get("level") or "info").lower()
-                    stats_obj = entry.get("stats")
+                    proc = await asyncio.create_subprocess_exec(
+                        *cmd,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                    )
+                    state.process = proc
 
-                    if stats_obj and isinstance(stats_obj, dict):
-                        cur_bytes = max(
-                            int(stats_obj.get("bytes") or 0),
-                            int(stats_obj.get("serverSideCopyBytes") or 0),
-                            int(stats_obj.get("serverSideMoveBytes") or 0),
-                        )
-                        tot_bytes = int(stats_obj.get("totalBytes") or 0)
-                        cur_files = max(
-                            int(stats_obj.get("transfers") or 0),
-                            int(stats_obj.get("serverSideCopies") or 0),
-                            int(stats_obj.get("serverSideMoves") or 0),
-                        )
-                        tot_files = int(stats_obj.get("totalTransfers") or 0)
-                        speed = float(stats_obj.get("speed") or 0.0)
-                        eta = stats_obj.get("eta")
+                    assert proc.stderr is not None
+                    while True:
+                        line_bytes = await proc.stderr.readline()
+                        if not line_bytes:
+                            break
+                        line_str = line_bytes.decode("utf-8", errors="replace").strip()
+                        if not line_str:
+                            continue
 
-                        state.current_attempt_bytes = cur_bytes
-                        state.total_bytes_estimate = state.completed_attempts_bytes + tot_bytes
-                        state.current_attempt_files = cur_files
-                        state.total_files_estimate = state.completed_attempts_files + tot_files
-                        state.speed_bps = speed
-                        state.eta_seconds = int(eta) if isinstance(eta, (int, float)) else None
-
-                        overall_total = state.total_bytes_estimate
-                        overall_done = state.completed_attempts_bytes + cur_bytes
-                        if overall_total > 0:
-                            state.percentage = min(100.0, (overall_done / overall_total) * 100.0)
-
-                        raw_transferring = stats_obj.get("transferring") or []
-                        state.transferring = [
-                            {
-                                "name": tf.get("name", ""),
-                                "size": int(tf.get("size") or 0),
-                                "bytes": int(tf.get("bytes") or 0),
-                                "percentage": int(tf.get("percentage") or 0),
-                                "speed": float(tf.get("speed") or 0.0),
-                            }
-                            for tf in raw_transferring[:6]
-                            if isinstance(tf, dict)
-                        ]
-
-                        last_err = str(stats_obj.get("lastError") or "")
-                        if last_err and _looks_like_quota_error(last_err):
-                            quota_hit_detected = True
-
-                        # Chủ động xoay vòng SA ngay khi chạm ngưỡng an toàn (mặc định 720 GB / 24h)
-                        if not is_dry_run and (sa_prior_24h + cur_bytes) >= limit_bytes and not state.cancel_requested:
-                            proactive_rotated = True
-                            state.add_log(
-                                f"SA {sa_email} đạt ngưỡng an toàn {limit_gb:.0f}GB/24h -> Chủ động chuyển sang SA tiếp theo..."
-                            )
-                            try:
-                                proc.terminate()
-                            except ProcessLookupError:
-                                pass
-                    else:
-                        obj_name = entry.get("object")
-                        if level in ("error", "critical"):
-                            err_line = f"{obj_name + ': ' if obj_name else ''}{msg}"
-                            stderr_error_lines.append(err_line)
-                            state.add_log(f"LỖI: {err_line}")
-                            if _looks_like_quota_error(err_line):
+                        try:
+                            entry = json.loads(line_str)
+                        except json.JSONDecodeError:
+                            stderr_error_lines.append(line_str)
+                            if _looks_like_quota_error(line_str):
                                 quota_hit_detected = True
-                        elif obj_name and ("Copied" in msg or "Moved" in msg or "Deleted" in msg or is_dry_run):
-                            state.add_log(f"{msg}: {obj_name}")
-                        elif _looks_like_quota_error(msg):
-                            quota_hit_detected = True
-                            state.add_log(f"Cảnh báo Quota: {msg}")
+                            continue
 
-                return_code = await proc.wait()
-                state.process = None
+                        msg = str(entry.get("msg") or "")
+                        level = str(entry.get("level") or "info").lower()
+                        stats_obj = entry.get("stats")
 
-            # Ghi nhận dung lượng đã tải lên bởi SA trong lượt này
+                        if stats_obj and isinstance(stats_obj, dict):
+                            cur_bytes = max(
+                                int(stats_obj.get("bytes") or 0),
+                                int(stats_obj.get("serverSideCopyBytes") or 0),
+                                int(stats_obj.get("serverSideMoveBytes") or 0),
+                            )
+                            tot_bytes = int(stats_obj.get("totalBytes") or 0)
+                            cur_files = max(
+                                int(stats_obj.get("transfers") or 0),
+                                int(stats_obj.get("serverSideCopies") or 0),
+                                int(stats_obj.get("serverSideMoves") or 0),
+                            )
+                            tot_files = int(stats_obj.get("totalTransfers") or 0)
+                            speed = float(stats_obj.get("speed") or 0.0)
+                            eta = stats_obj.get("eta")
+
+                            state.current_attempt_bytes = cur_bytes
+                            state.total_bytes_estimate = state.completed_attempts_bytes + tot_bytes
+                            state.current_attempt_files = cur_files
+                            state.total_files_estimate = state.completed_attempts_files + tot_files
+                            state.speed_bps = speed
+                            state.eta_seconds = int(eta) if isinstance(eta, (int, float)) else None
+
+                            overall_total = state.total_bytes_estimate
+                            overall_done = state.completed_attempts_bytes + cur_bytes
+                            if overall_total > 0:
+                                state.percentage = min(100.0, (overall_done / overall_total) * 100.0)
+
+                            raw_transferring = stats_obj.get("transferring") or []
+                            state.transferring = [
+                                {
+                                    "name": tf.get("name", ""),
+                                    "size": int(tf.get("size") or 0),
+                                    "bytes": int(tf.get("bytes") or 0),
+                                    "percentage": int(tf.get("percentage") or 0),
+                                    "speed": float(tf.get("speed") or 0.0),
+                                }
+                                for tf in raw_transferring[:6]
+                                if isinstance(tf, dict)
+                            ]
+
+                            last_err = str(stats_obj.get("lastError") or "")
+                            if last_err and _looks_like_quota_error(last_err):
+                                quota_hit_detected = True
+                        else:
+                            obj_name = entry.get("object")
+                            if level in ("error", "critical"):
+                                err_line = f"{obj_name + ': ' if obj_name else ''}{msg}"
+                                stderr_error_lines.append(err_line)
+                                state.add_log(f"LỖI: {err_line}")
+                                if _looks_like_quota_error(err_line):
+                                    quota_hit_detected = True
+                            elif obj_name and ("Copied" in msg or "Moved" in msg or "Deleted" in msg or is_dry_run):
+                                state.add_log(f"{msg}: {obj_name}")
+                            elif _looks_like_quota_error(msg):
+                                quota_hit_detected = True
+                                state.add_log(f"Cảnh báo Quota: {msg}")
+
+                    return_code = await proc.wait()
+                    state.process = None
+            finally:
+                async with _ALLOC_LOCK:
+                    RESERVED_SA_IDS.discard(sa_id)
+
             if not is_dry_run and state.current_attempt_bytes > 0:
                 record_sa_usage(sa_id, state.current_attempt_bytes, job_id=job_id)
 
@@ -445,7 +553,7 @@ async def _execute_job_with_rotation(
                 state.add_log("Đã dừng tiến trình thành công.")
                 break
 
-            if return_code == 0 and not proactive_rotated:
+            if return_code == 0:
                 final_status = "success"
                 state.percentage = 100.0
                 with get_db() as conn:
@@ -459,12 +567,12 @@ async def _execute_job_with_rotation(
                 )
                 break
 
-            # Kiểm tra nếu dừng do chạm ngưỡng 750GB/24h hoặc chủ động xoay vòng
             combined_err = "\n".join(stderr_error_lines)
-            if proactive_rotated or quota_hit_detected or _looks_like_quota_error(combined_err):
+            soft_cutoff_hit = _looks_like_soft_cutoff(return_code, combined_err)
+            if soft_cutoff_hit or quota_hit_detected or _looks_like_quota_error(combined_err):
                 reason = (
-                    f"Đạt ngưỡng cấu hình {limit_gb:.0f}GB/24h"
-                    if proactive_rotated
+                    f"Đạt ngưỡng an toàn {limit_gb:.0f}GB/24h (soft-cutoff hoàn tất file đang dở)"
+                    if soft_cutoff_hit
                     else "Chạm giới hạn upload 750GB/ngày của Google Drive"
                 )
                 mark_sa_cooldown(sa_id, hours=cooldown_hours, reason=reason)
@@ -484,10 +592,8 @@ async def _execute_job_with_rotation(
                         f"Tiến độ tích lũy: {format_bytes(state.completed_attempts_bytes)}",
                     ],
                 )
-                # Tiếp tục vòng lặp while để chạy tiếp bằng SA kế tiếp!
                 continue
 
-            # Lỗi khác (ví dụ SA chưa được cấp quyền vào Shared Drive hoặc lỗi mạng nghiêm trọng)
             readable_err = translate_gdrive_error(combined_err)
             with get_db() as conn:
                 conn.execute(
@@ -495,7 +601,6 @@ async def _execute_job_with_rotation(
                     (readable_err, sa_id),
                 )
 
-            # Nếu lỗi quyền của riêng SA này và vẫn còn SA khác trong nhóm, thử SA tiếp theo
             if (
                 "thành viên" in readable_err
                 or "thiếu quyền" in readable_err
@@ -549,19 +654,16 @@ async def _execute_job_with_rotation(
                     state.run_id,
                 ),
             )
-            if not is_dry_run:
-                conn.execute(
-                    "UPDATE sync_jobs SET last_status = ? WHERE id = ?",
-                    (final_status, job_id),
-                )
-            else:
-                # Khôi phục trạng thái hiển thị sau khi dry-run
-                conn.execute(
-                    "UPDATE sync_jobs SET last_status = ? WHERE id = ?",
-                    ("success" if final_status == "success" else final_status, job_id),
-                )
+            conn.execute(
+                "UPDATE sync_jobs SET last_status = ? WHERE id = ?",
+                ("success" if (is_dry_run and final_status == "success") else final_status, job_id),
+            )
 
         ACTIVE_JOBS.pop(job_id, None)
+        try:
+            prune_job_runs_history()
+        except Exception:
+            pass
 
         if not is_dry_run:
             if final_status == "success":
@@ -569,8 +671,8 @@ async def _execute_job_with_rotation(
                     "success",
                     f"Đồng bộ hoàn tất - {job['name']}",
                     [
-                        f"Chế độ: {mode.upper()}",
-                        f"Dung lượng tải lên: {format_bytes(total_bytes)} ({total_files} file)",
+                        f"Loại: {'SERVER-SIDE CLONE' if is_drive_to_drive else mode.upper()}",
+                        f"Dung lượng truyền tải: {format_bytes(total_bytes)} ({total_files} file)",
                         f"Tốc độ trung bình: {format_bytes(avg_speed)}/s",
                         f"Thời gian chạy: {int(elapsed)} giây",
                         f"SA sử dụng: {len(state.sa_used_emails)} (Xoay vòng: {state.sa_rotations} lần)",

@@ -275,3 +275,48 @@ async def create_remote_directory(
             return False, translate_gdrive_error(stderr.decode("utf-8", errors="replace"))
     except Exception as exc:
         return False, str(exc)
+
+
+async def get_shared_drive_stats(
+    sa_filename: str,
+    shared_drive_id: str,
+) -> Tuple[bool, Dict[str, int], str]:
+    """Đếm tổng dung lượng và tổng số lượng file trên Shared Drive (kiểm tra giới hạn 400.000 mục của Google)."""
+    binary = get_rclone_binary()
+    if not binary:
+        return False, {}, "Không tìm thấy binary rclone."
+    try:
+        with temp_gdrive_config(sa_filename, shared_drive_id=shared_drive_id) as conf_path:
+            proc = await asyncio.create_subprocess_exec(
+                binary,
+                "size",
+                "gdrive:",
+                "--json",
+                "--fast-list",
+                "--config",
+                str(conf_path),
+                "--contimeout",
+                "10s",
+                "--timeout",
+                "60s",
+                "--retries",
+                "1",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=90.0)
+            if proc.returncode != 0:
+                return False, {}, translate_gdrive_error(stderr.decode("utf-8", errors="replace"))
+            data = json.loads(stdout.decode("utf-8", errors="replace") or "{}")
+            return (
+                True,
+                {
+                    "count": int(data.get("count") or 0),
+                    "bytes": int(data.get("bytes") or 0),
+                },
+                "OK",
+            )
+    except asyncio.TimeoutError:
+        return False, {}, "Quá thời gian chờ (90s) khi đếm file trên Shared Drive quá lớn."
+    except Exception as exc:
+        return False, {}, f"Không thể thống kê Shared Drive: {exc}"

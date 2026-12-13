@@ -19,17 +19,22 @@ Công cụ quản trị **Rclone có giao diện Web (Web GUI)** đóng gói s�
      - **Mount trực tiếp thư mục SA có sẵn trên Pi (`PI_SA_PATH` trong `config.env`):** Gắn thẳng thư mục chứa hàng trăm file `0.json, 1.json...` trên Pi vào `/host_sa:ro` (chỉ đọc), tự động quét khi khởi động container và có nút quét lại / chọn thư mục con (`accounts/`) ngay trên Web GUI.
      - **Kéo & thả trực tiếp trên Web GUI:** Upload hàng loạt file `.json` từ trình duyệt.
    - Tự động sắp xếp theo thứ tự số tự nhiên (`0.json, 1.json, 2.json... 10.json`) và lọc trùng theo `client_email`.
+   - **Xoay vòng mượt không cắt ngang file lớn (`--cutoff-mode=soft`):** Khi chạm ngưỡng an toàn 720GB/24h, Rclone ngừng nhận file mới nhưng tải nốt file đang dở tới 100% rồi mới đổi sang SA tiếp theo (không làm tăng RAM đệm của Pi và không phải tải lại file lớn từ đầu).
+   - **Khóa SA độc lập & Hàng đợi Job (Job Queue):** Các tiến trình chạy song song tự động khóa SA riêng biệt không đụng độ nhau; hỗ trợ giới hạn số Job chạy đồng thời tối đa trên Pi 4 để tránh nghẽn I/O ổ cứng USB.
    - Nút **Copy toàn bộ Email SA** 1 chạm để dán nhanh vào Google Group hoặc danh sách thành viên của Bộ nhớ dùng chung.
 
-3. **Chọn Thư mục hoặc File đơn lẻ trực quan & Lập lịch Cron:**
-   - Duyệt cây dữ liệu trên Raspberry Pi (`/data`) và trên Google Shared Drive nguồn để **chọn cả thư mục** hoặc **chọn từng tệp tin đơn lẻ** (hiển thị dung lượng file kèm ô tìm kiếm lọc nhanh).
+3. **Tối ưu chuyên sâu cho Google Shared Drive & Lập lịch Cron:**
+   - **Kiểm tra dung lượng & Trần 400.000 mục của Shared Drive:** Đếm trực tiếp tổng dung lượng và số lượng file trên từng Bộ nhớ dùng chung (`📊 Đếm file`) kèm thanh cảnh báo giới hạn 400.000 mục của Google.
+   - Tích hợp tùy chọn `--tpslimit` (chống lỗi `403 Rate Limit` khi đồng bộ hàng vạn file nhỏ) và `--fast-list` (tăng tốc quét thư mục lớn).
+   - Duyệt cây dữ liệu trên Raspberry Pi (`/data`) và trên Google Shared Drive nguồn để **chọn cả thư mục** hoặc **chọn từng tệp tin đơn lẻ** (kèm ô tìm kiếm lọc nhanh).
    - Hỗ trợ chế độ `COPY`, `SYNC`, `MOVE` và `DRY-RUN` (chạy thử) cùng bộ lập lịch Cron tự động.
 
-4. **Bảo mật Phiên đăng nhập tự động hết hạn & Siêu nhẹ cho Pi 4:**
-   - Bảo vệ Web GUI bằng mật khẩu cấu hình trong `config.env`.
-   - **Giới hạn thời gian phiên đăng nhập (mặc định 30 phút):** Có đồng hồ đếm ngược trên giao diện, tự động đăng xuất bắt đăng nhập lại khi hết giờ, và **có thể thay đổi trực tiếp số phút hết hạn ngay tại mục "📜 Lịch sử & Cài đặt"**.
-   - Sử dụng file cấu hình tường minh `config.env` (thay cho file ẩn `.env`), chuẩn hóa ASCII + Unix LF không lỗi font trên SSH/`nano`.
-   - Khi nghỉ (Idle) chỉ tốn **~50–70 MB RAM**; giải phóng 100% RAM của tiến trình `rclone` ngay khi Job kết thúc. Tích hợp cảnh báo qua **Telegram Bot**.
+4. **Bảo mật nâng cao, Bảo vệ thẻ nhớ SD & Giám sát phần cứng Pi 4:**
+   - **Chống dò mật khẩu (Brute-Force) & Thu hồi Phiên:** Tự động tạm khóa IP 5 phút nếu nhập sai mật khẩu quá 5 lần; thu hồi hiệu lực token ngay phía server khi bấm Đăng xuất; ẩn bảo mật Telegram Bot Token trên giao diện Web.
+   - **Giới hạn thời gian phiên đăng nhập (mặc định 30 phút):** Có đồng hồ đếm ngược trên giao diện, tự động đăng xuất khi hết giờ và tùy chỉnh trực tiếp tại mục **"📜 Lịch sử & Cài đặt"**.
+   - **Bảo vệ 100% thẻ nhớ MicroSD (`/dev/shm` RAM Disk) & Tự động dọn SQLite:** Toàn bộ file cấu hình Rclone tạm thời được sinh trên RAM Disk `/dev/shm` (không phát sinh chu kỳ ghi/xóa lên thẻ nhớ SD); tự động giữ lại số lượng bản ghi lịch sử tối ưu (mặc định 200 phiên) để database luôn gọn nhẹ.
+   - **Giám sát sức khỏe Pi 4 trực tiếp:** Hiển thị Nhiệt độ CPU (`°C`), mức dùng RAM, dung lượng trống ổ `/data` ngay trên Dashboard.
+   - Sử dụng file cấu hình tường minh `config.env` chuẩn ASCII + Unix LF. Khi nghỉ (Idle) chỉ tốn **~50–70 MB RAM**; giải phóng 100% RAM của tiến trình `rclone` ngay khi Job kết thúc.
 
 ---
 

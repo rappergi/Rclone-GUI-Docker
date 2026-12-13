@@ -59,6 +59,7 @@
         <div class="sys-pill">
           <strong id="rcloneVersionText">Đang kiểm tra Rclone...</strong>
           <span id="sysTimezoneText">TZ: Asia/Ho_Chi_Minh</span>
+          <span id="sidebarPiHealthText" style="display:block; margin-top:3px; color:#60a5fa;"></span>
         </div>
         <button id="logoutBtn" class="btn btn-sm" style="display:none; width:100%;">Đăng xuất</button>
       </div>
@@ -78,6 +79,8 @@
             <button class="btn btn-primary" onclick="openJobModal(null, 'local_to_drive')">+ Đồng bộ Pi → Drive</button>
           </div>
         </div>
+
+        <div id="piHealthBar" class="health-strip"></div>
 
         <div class="kpi-grid">
           <div class="kpi-card">
@@ -260,10 +263,19 @@
               <span class="hint">Mặc định 24 giờ theo chu kỳ hồi quota của Google Drive.</span>
             </div>
 
-            <div class="form-group full">
+            <div class="form-group">
               <label>Thời gian tự động hết hạn phiên đăng nhập Web (Phút)</label>
-              <input type="number" id="setSessionTimeout" min="1" max="43200" step="1" style="max-width: 280px;" />
-              <span class="hint">Sau khoảng thời gian này kể từ lúc đăng nhập, hệ thống tự động đăng xuất và yêu cầu đăng nhập lại (Mặc định: 30 phút).</span>
+              <input type="number" id="setSessionTimeout" min="1" max="43200" step="1" />
+              <span class="hint">Tự động đăng xuất sau khoảng thời gian này kể từ lúc đăng nhập (Mặc định: 30 phút).</span>
+            </div>
+
+            <div class="form-group">
+              <label>Hàng đợi Job đồng thời &amp; Lưu trữ lịch sử SQLite</label>
+              <div class="input-with-btn">
+                <input type="number" id="setMaxConcurrentJobs" min="1" max="8" step="1" title="Số Job chạy tối đa cùng lúc" placeholder="Số Job song song" />
+                <input type="number" id="setMaxHistoryRuns" min="20" max="5000" step="10" title="Số bản ghi lịch sử giữ lại" placeholder="Số bản ghi log" />
+              </div>
+              <span class="hint">Ô trái: Số Job chạy song song tối đa trên Pi 4 (Mặc định: 2) • Ô phải: Số phiên log giữ lại (Mặc định: 200).</span>
             </div>
 
             <div class="form-group full" style="margin-top: 6px;">
@@ -274,8 +286,12 @@
             </div>
 
             <div class="form-group">
-              <label>Telegram Bot Token</label>
-              <input type="password" id="setTgToken" placeholder="123456789:ABCdefGHIjklMNO..." />
+              <label>Telegram Bot Token <span id="tgTokenMaskedBadge" class="hint" style="font-weight:400;"></span></label>
+              <div class="input-with-btn">
+                <input type="password" id="setTgToken" placeholder="123456789:ABCdefGHIjklMNO..." />
+                <button type="button" id="clearTgTokenBtn" class="btn btn-sm btn-danger" style="display:none;" onclick="markClearTelegramToken()">Xóa Token</button>
+              </div>
+              <span class="hint">Token đã lưu được ẩn bảo mật. Để trống ô này khi Lưu sẽ giữ nguyên Token cũ.</span>
             </div>
             <div class="form-group">
               <label>Telegram Chat ID</label>
@@ -423,6 +439,24 @@
               <option value="128M">Chunk 128M</option>
             </select>
           </div>
+        </div>
+
+        <div class="form-group">
+          <label>Giới hạn tốc độ gọi API (--tpslimit)</label>
+          <select id="jobTpslimit">
+            <option value="0">Mặc định (Không giới hạn — Phù hợp file vừa &amp; lớn)</option>
+            <option value="8">8 req/giây (Khuyên dùng cho thư mục hàng vạn file nhỏ)</option>
+            <option value="12">12 req/giây (Cân bằng)</option>
+            <option value="4">4 req/giây (Siêu an toàn chống lỗi 403 Rate Limit)</option>
+          </select>
+        </div>
+
+        <div class="form-group" style="justify-content: center;">
+          <label>Tăng tốc quét thư mục lớn trên Shared Drive</label>
+          <label class="check-row" style="margin-top: 6px;">
+            <input type="checkbox" id="jobFastList" />
+            <span>Bật <code>--fast-list</code> (Gom danh sách ít tốn API hơn)</span>
+          </label>
         </div>
 
         <div class="form-group full">

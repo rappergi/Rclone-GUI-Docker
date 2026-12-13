@@ -71,6 +71,9 @@ def init_db() -> None:
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
                 discovered_by_sa TEXT DEFAULT '',
+                last_files_count INTEGER DEFAULT NULL,
+                last_bytes_total INTEGER DEFAULT NULL,
+                stats_checked_at TEXT DEFAULT NULL,
                 updated_at TEXT NOT NULL
             );
 
@@ -91,6 +94,8 @@ def init_db() -> None:
                 bwlimit TEXT DEFAULT '',
                 transfers INTEGER DEFAULT 4,
                 chunk_size TEXT DEFAULT '32M',
+                tpslimit INTEGER DEFAULT 0,
+                fast_list INTEGER DEFAULT 0,
                 exclude_patterns TEXT DEFAULT '',
                 last_run_at TEXT DEFAULT NULL,
                 last_status TEXT DEFAULT 'idle',
@@ -134,16 +139,33 @@ def init_db() -> None:
             ("src_shared_drive_id", "TEXT DEFAULT ''"),
             ("src_shared_drive_name", "TEXT DEFAULT ''"),
             ("source_is_file", "INTEGER DEFAULT 0"),
+            ("tpslimit", "INTEGER DEFAULT 0"),
+            ("fast_list", "INTEGER DEFAULT 0"),
         ]
         for col_name, col_def in migrations:
             if col_name not in existing_cols:
                 conn.execute(f"ALTER TABLE sync_jobs ADD COLUMN {col_name} {col_def}")
+
+        existing_drive_cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(shared_drives)").fetchall()
+        }
+        drive_migrations = [
+            ("last_files_count", "INTEGER DEFAULT NULL"),
+            ("last_bytes_total", "INTEGER DEFAULT NULL"),
+            ("stats_checked_at", "TEXT DEFAULT NULL"),
+        ]
+        for col_name, col_def in drive_migrations:
+            if col_name not in existing_drive_cols:
+                conn.execute(f"ALTER TABLE shared_drives ADD COLUMN {col_name} {col_def}")
 
         # Khởi tạo cài đặt mặc định nếu chưa có
         defaults = {
             "sa_daily_limit_gb": str(DEFAULT_SA_DAILY_LIMIT_GB),
             "sa_cooldown_hours": "24",
             "session_timeout_minutes": str(DEFAULT_SESSION_TIMEOUT_MINUTES),
+            "max_concurrent_jobs": "2",
+            "max_history_runs": "200",
             "telegram_enabled": "0",
             "telegram_bot_token": "",
             "telegram_chat_id": "",
@@ -164,12 +186,12 @@ def init_db() -> None:
             SET status = 'failed',
                 finished_at = ?,
                 error_message = 'Tiến trình bị gián đoạn do khởi động lại hệ thống/container.'
-            WHERE status = 'running'
+            WHERE status IN ('running', 'queued')
             """,
             (utc_now_iso(),),
         )
         conn.execute(
-            "UPDATE sync_jobs SET last_status = 'failed' WHERE last_status = 'running'"
+            "UPDATE sync_jobs SET last_status = 'failed' WHERE last_status IN ('running', 'queued')"
         )
 
 
@@ -190,10 +212,34 @@ def update_settings(updates: Dict[str, Any]) -> Dict[str, str]:
     return get_all_settings()
 
 
+def prune_job_runs_history() -> None:
+    """Giữ lại tối đa max_history_runs bản ghi lịch sử đã kết thúc để SQLite luôn gọn nhẹ trên Pi."""
+    settings = get_all_settings()
+    try:
+        keep_limit = max(20, min(5000, int(float(settings.get("max_history_runs", "200")))))
+    except ValueError:
+        keep_limit = 200
+    with get_db() as conn:
+        conn.execute(
+            """
+            DELETE FROM job_runs
+            WHERE status NOT IN ('running', 'queued')
+              AND id NOT IN (
+                  SELECT id FROM job_runs
+                  WHERE status NOT IN ('running', 'queued')
+                  ORDER BY id DESC
+                  LIMIT ?
+              )
+            """,
+            (keep_limit,),
+        )
+
+
 def prune_old_usage_logs() -> None:
     cutoff = (datetime.now(timezone.utc) - timedelta(days=3)).isoformat()
     with get_db() as conn:
         conn.execute("DELETE FROM sa_usage_log WHERE recorded_at < ?", (cutoff,))
+    prune_job_runs_history()
 
 
 def record_sa_usage(sa_id: int, bytes_uploaded: int, job_id: Optional[int] = None) -> None:

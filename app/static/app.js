@@ -12,6 +12,8 @@ let state = {
   pollTimer: null,
   sessionTimer: null,
   sessionExpiresAt: null,
+  clearTgTokenPending: false,
+  tmpConfInRam: false,
 };
 
 // -------------------- Utilities --------------------
@@ -229,6 +231,9 @@ function startLivePolling() {
       const res = await api("/api/jobs/active");
       const prevCount = state.activeJobs.length;
       state.activeJobs = res.items || [];
+      if (res.system_health) {
+        renderSystemHealth(res.system_health, state.tmpConfInRam);
+      }
       updateActiveBadge();
       if (state.currentTab === "dashboard") {
         renderLiveJobs();
@@ -253,12 +258,49 @@ function updateActiveBadge() {
 
 // -------------------- Dashboard --------------------
 
+function renderSystemHealth(h, tmpInRam = false) {
+  if (!h) return;
+  const chips = [];
+  if (h.cpu_temp_c !== null && h.cpu_temp_c !== undefined) {
+    const t = Number(h.cpu_temp_c);
+    const color = t >= 78 ? "#f87171" : t >= 66 ? "#fbbf24" : "#34d399";
+    chips.push(`<div class="health-chip">🌡️ CPU Pi: <strong style="color:${color};">${t.toFixed(1)}°C</strong>${h.load_1m !== null && h.load_1m !== undefined ? ` <span class="hint">(Load ${h.load_1m})</span>` : ""}</div>`);
+  }
+  if (h.memory) {
+    chips.push(
+      `<div class="health-chip">🧠 RAM: <strong>${formatBytes(h.memory.used_bytes)}</strong> / ${formatBytes(h.memory.total_bytes)} (${h.memory.percent}%)</div>`
+    );
+  }
+  if (h.data_disk) {
+    chips.push(
+      `<div class="health-chip">💾 Ổ /data trống: <strong>${formatBytes(h.data_disk.free_bytes)}</strong> / ${formatBytes(h.data_disk.total_bytes)}</div>`
+    );
+  }
+  if (tmpInRam) {
+    chips.push(`<div class="health-chip">🛡️ Bảo vệ thẻ nhớ SD: <strong style="color:#34d399;">RAM Disk (/dev/shm)</strong></div>`);
+  }
+
+  const bar = document.getElementById("piHealthBar");
+  if (bar) bar.innerHTML = chips.join("");
+
+  const sideEl = document.getElementById("sidebarPiHealthText");
+  if (sideEl) {
+    const parts = [];
+    if (h.cpu_temp_c !== null && h.cpu_temp_c !== undefined) parts.push(`${h.cpu_temp_c}°C`);
+    if (h.memory) parts.push(`RAM ${h.memory.percent}%`);
+    sideEl.textContent = parts.join(" • ");
+  }
+}
+
 async function loadDashboard() {
   const d = await api("/api/dashboard");
   document.getElementById("rcloneVersionText").textContent = d.rclone.available
     ? `${d.rclone.version} (${d.rclone.arch || "linux"})`
     : d.rclone.version;
   document.getElementById("sysTimezoneText").textContent = `TZ: ${d.timezone}`;
+
+  state.tmpConfInRam = Boolean(d.tmp_conf_in_ram);
+  renderSystemHealth(d.system_health, state.tmpConfInRam);
 
   document.getElementById("kpiSaReady").textContent = `${d.sa_summary.ready} / ${d.sa_summary.total}`;
   document.getElementById("kpiSaCapacity").textContent = `Khả dụng hôm nay: ~${d.sa_summary.daily_capacity_gb} GB`;
@@ -296,6 +338,7 @@ function renderLiveJobs() {
           <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
             <div>
               <strong style="font-size:15px;">${escapeHtml(aj.job_name)}</strong>
+              ${aj.phase === "queued" ? '<span class="badge badge-warning" style="margin-left:8px;">⏳ ĐANG XẾP HÀNG CHỜ</span>' : ""}
               <span class="badge badge-running" style="margin-left:8px;">${aj.job_type === "drive_to_drive" ? "☁️⇄☁️ SERVER-SIDE CLONE • " : ""}${escapeHtml(aj.sync_mode.toUpperCase())}${aj.trigger_type === "dry_run" ? " • DRY-RUN" : ""}</span>
             </div>
             <button class="btn btn-sm btn-danger" onclick="stopJob(${aj.job_id})">⏹ Dừng ngay</button>
@@ -347,6 +390,7 @@ async function loadJobs() {
 }
 
 function statusBadgeHtml(st, isRunning) {
+  if (st === "queued") return `<span class="badge badge-warning">⏳ Chờ hàng đợi</span>`;
   if (isRunning || st === "running") return `<span class="badge badge-running">⚡ Đang chạy</span>`;
   if (st === "success") return `<span class="badge badge-success">✓ Thành công</span>`;
   if (st === "quota_exhausted") return `<span class="badge badge-warning">⚠ Hết sạch SA</span>`;
@@ -457,7 +501,7 @@ function renderJobsTables() {
             <td>
               ${j.job_type === "drive_to_drive" ? '<span class="badge badge-ready">SERVER-SIDE</span> ' : ""}
               <span class="badge badge-muted">${escapeHtml(j.sync_mode.toUpperCase())}</span>
-              <div class="hint">${j.transfers} luồng${j.job_type !== "drive_to_drive" ? ` • ${escapeHtml(j.chunk_size)}${j.bwlimit ? ` • Giới hạn ${escapeHtml(j.bwlimit)}` : ""}` : " • Trực tiếp trên Google"}</div>
+              <div class="hint">${j.transfers} luồng${j.tpslimit ? ` • TPS ${j.tpslimit}` : ""}${j.fast_list ? " • fast-list" : ""}${j.job_type !== "drive_to_drive" ? ` • ${escapeHtml(j.chunk_size)}${j.bwlimit ? ` • ${escapeHtml(j.bwlimit)}` : ""}` : ""}</div>
             </td>
             <td>
               ${
@@ -585,6 +629,8 @@ function openJobModal(editJobId = null, defaultType = "local_to_drive") {
       document.getElementById("jobBwlimit").value = j.bwlimit || "";
       document.getElementById("jobTransfers").value = j.transfers || 4;
       document.getElementById("jobChunkSize").value = j.chunk_size || "32M";
+      document.getElementById("jobTpslimit").value = String(j.tpslimit || 0);
+      document.getElementById("jobFastList").checked = Boolean(j.fast_list);
       document.getElementById("jobExcludes").value = j.exclude_patterns || "";
       document.getElementById("jobEnabled").checked = Boolean(j.enabled);
 
@@ -660,6 +706,8 @@ document.getElementById("jobForm").addEventListener("submit", async (e) => {
     bwlimit: isClone ? "" : document.getElementById("jobBwlimit").value.trim(),
     transfers: Number(document.getElementById("jobTransfers").value || 4),
     chunk_size: document.getElementById("jobChunkSize").value,
+    tpslimit: Number(document.getElementById("jobTpslimit").value || 0),
+    fast_list: document.getElementById("jobFastList").checked,
     exclude_patterns: document.getElementById("jobExcludes").value.trim(),
   };
 
@@ -1091,32 +1139,65 @@ function renderSharedDrives() {
         <tr>
           <th>Tên Bộ nhớ dùng chung</th>
           <th>Team Drive ID</th>
-          <th>Nguồn phát hiện</th>
+          <th>Dung lượng &amp; Giới hạn 400.000 mục</th>
           <th>Cập nhật lúc</th>
-          <th>Kiểm tra quyền nhóm SA</th>
+          <th>Công cụ kiểm tra</th>
         </tr>
       </thead>
       <tbody>
         ${state.sharedDrives
-          .map(
-            (d) => `
+          .map((d) => {
+            let statsHtml = `<span class="hint">Chưa thống kê (Bấm 📊 Đếm file)</span>`;
+            if (d.last_files_count !== null && d.last_files_count !== undefined) {
+              const cnt = Number(d.last_files_count);
+              const pct = Math.min(100, Number(((cnt / 400000) * 100).toFixed(1)));
+              statsHtml = `
+                <div style="min-width:190px;">
+                  <div style="display:flex; justify-content:space-between; font-size:11.5px; margin-bottom:4px;">
+                    <span><strong>${formatBytes(d.last_bytes_total || 0)}</strong> • ${cnt.toLocaleString("vi-VN")}/400k mục</span>
+                    <span>${pct}%</span>
+                  </div>
+                  <div class="progress-track" style="height:7px;">
+                    <div class="progress-fill ${pct >= 80 ? "warn" : ""}" style="width:${pct}%"></div>
+                  </div>
+                </div>`;
+            }
+            return `
           <tr>
-            <td><strong>☁️ ${escapeHtml(d.name)}</strong></td>
+            <td>
+              <strong>☁️ ${escapeHtml(d.name)}</strong>
+              <div class="mono hint">${escapeHtml(d.discovered_by_sa)}</div>
+            </td>
             <td class="mono">${escapeHtml(d.id)}</td>
-            <td class="mono hint">${escapeHtml(d.discovered_by_sa)}</td>
-            <td>${formatDateTime(d.updated_at)}</td>
+            <td>${statsHtml}</td>
+            <td>${formatDateTime(d.stats_checked_at || d.updated_at)}</td>
             <td>
               <div class="btn-row">
-                <button class="btn btn-sm btn-success" onclick="verifyPoolOnDrive('${escapeJsArg(d.id)}', '${escapeJsArg(d.name)}')">🛡 Kiểm tra toàn bộ SA</button>
+                <button class="btn btn-sm" onclick="checkDriveStats('${escapeJsArg(d.id)}', '${escapeJsArg(d.name)}')">📊 Đếm file</button>
+                <button class="btn btn-sm btn-success" onclick="verifyPoolOnDrive('${escapeJsArg(d.id)}', '${escapeJsArg(d.name)}')">🛡 Kiểm tra SA</button>
                 <button class="btn btn-sm btn-danger" onclick="deleteDrive('${escapeJsArg(d.id)}')">Xóa</button>
               </div>
             </td>
-          </tr>`
-          )
+          </tr>`;
+          })
           .join("")}
       </tbody>
     </table>
   `;
+}
+
+async function checkDriveStats(driveId, driveName) {
+  showToast(`Đang thống kê số lượng file và dung lượng trên '${driveName}'...`, "info");
+  try {
+    const res = await api(`/api/shared-drives/${encodeURIComponent(driveId)}/stats`, { method: "POST" });
+    showToast(
+      `'${driveName}': ${formatBytes(res.bytes_total)} — ${res.files_count.toLocaleString("vi-VN")} / 400.000 mục (${res.items_percent}%)`,
+      "success"
+    );
+    await loadSharedDrives();
+  } catch (err) {
+    showToast(err.message, "error");
+  }
 }
 
 async function scanSharedDrives(insideModal = false) {
@@ -1258,13 +1339,31 @@ async function clearHistoryLogs() {
   showToast("Đã dọn sạch lịch sử.", "success");
 }
 
+function markClearTelegramToken() {
+  state.clearTgTokenPending = true;
+  document.getElementById("setTgToken").value = "";
+  document.getElementById("setTgToken").placeholder = "Sẽ xóa Token khi bấm Lưu cài đặt";
+  document.getElementById("tgTokenMaskedBadge").textContent = "(Chờ xóa)";
+  document.getElementById("clearTgTokenBtn").style.display = "none";
+}
+
 async function loadSettings() {
   const s = await api("/api/settings");
+  state.clearTgTokenPending = false;
   document.getElementById("setSaLimitGb").value = s.sa_daily_limit_gb;
   document.getElementById("setSaCooldownHours").value = s.sa_cooldown_hours;
   document.getElementById("setSessionTimeout").value = s.session_timeout_minutes ?? 30;
+  document.getElementById("setMaxConcurrentJobs").value = s.max_concurrent_jobs ?? 2;
+  document.getElementById("setMaxHistoryRuns").value = s.max_history_runs ?? 200;
   document.getElementById("setTgEnabled").checked = s.telegram_enabled;
-  document.getElementById("setTgToken").value = s.telegram_bot_token;
+  document.getElementById("setTgToken").value = "";
+  document.getElementById("setTgToken").placeholder = s.has_telegram_token
+    ? `Đã lưu: ${s.telegram_bot_token_masked} (Nhập mới nếu muốn đổi)`
+    : "123456789:ABCdefGHIjklMNO...";
+  document.getElementById("tgTokenMaskedBadge").textContent = s.has_telegram_token
+    ? `(Đang lưu: ${s.telegram_bot_token_masked})`
+    : "";
+  document.getElementById("clearTgTokenBtn").style.display = s.has_telegram_token ? "inline-flex" : "none";
   document.getElementById("setTgChatId").value = s.telegram_chat_id;
   document.getElementById("setNotifySuccess").checked = s.notify_on_success;
   document.getElementById("setNotifyRotation").checked = s.notify_on_rotation;
@@ -1273,12 +1372,16 @@ async function loadSettings() {
 
 document.getElementById("settingsForm").addEventListener("submit", async (e) => {
   e.preventDefault();
+  const typedToken = document.getElementById("setTgToken").value.trim();
   const payload = {
     sa_daily_limit_gb: Number(document.getElementById("setSaLimitGb").value || 720),
     sa_cooldown_hours: Number(document.getElementById("setSaCooldownHours").value || 24),
     session_timeout_minutes: Number(document.getElementById("setSessionTimeout").value || 30),
+    max_concurrent_jobs: Number(document.getElementById("setMaxConcurrentJobs").value || 2),
+    max_history_runs: Number(document.getElementById("setMaxHistoryRuns").value || 200),
     telegram_enabled: document.getElementById("setTgEnabled").checked,
-    telegram_bot_token: document.getElementById("setTgToken").value.trim(),
+    telegram_bot_token: typedToken,
+    clear_telegram_token: state.clearTgTokenPending && !typedToken,
     telegram_chat_id: document.getElementById("setTgChatId").value.trim(),
     notify_on_success: document.getElementById("setNotifySuccess").checked,
     notify_on_rotation: document.getElementById("setNotifyRotation").checked,
@@ -1287,6 +1390,7 @@ document.getElementById("settingsForm").addEventListener("submit", async (e) => 
   try {
     await api("/api/settings", { method: "PUT", body: payload });
     showToast("Đã lưu cài đặt hệ thống!", "success");
+    await loadSettings();
     await syncSessionStatus();
     await loadDashboard();
   } catch (err) {
