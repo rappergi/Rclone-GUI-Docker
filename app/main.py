@@ -168,9 +168,20 @@ class TelegramTestRequest(BaseModel):
 # -------------------- Frontend & Auth --------------------
 
 
+@app.middleware("http")
+async def disable_static_browser_cache(request: Request, call_next):
+    response = await call_next(request)
+    if request.url.path == "/" or request.url.path.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-cache, must-revalidate"
+    return response
+
+
 @app.get("/", include_in_schema=False)
 async def serve_spa():
-    return FileResponse(str(STATIC_DIR / "index.html"))
+    return FileResponse(
+        str(STATIC_DIR / "index.html"),
+        headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+    )
 
 
 @app.get("/api/health")
