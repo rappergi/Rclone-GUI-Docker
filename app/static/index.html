@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Pi 4 Rclone GUI — Google Shared Drive & SA Rotation</title>
-  <link rel="stylesheet" href="/static/styles.css?v=1.4.0" />
+  <link rel="stylesheet" href="/static/styles.css?v=1.4.1" />
 </head>
 <body>
   <!-- Màn hình đăng nhập -->
@@ -213,17 +213,18 @@
 
         <div class="card">
           <div class="card-header">
-            <div class="card-title">Thêm Bộ nhớ dùng chung thủ công (Tùy chọn)</div>
+            <div class="card-title">Thêm Bộ nhớ dùng chung hoặc Thư mục con thủ công (Hỗ trợ dán cả Link URL)</div>
           </div>
           <form id="manualDriveForm" class="form-grid">
             <div class="form-group">
-              <label>Team Drive ID (Trên URL Google Drive)</label>
-              <input type="text" id="manualDriveId" placeholder="VD: 0AxxxxxxxxxxxxxxxxPVA" required />
+              <label>Team Drive ID (0A...), Folder ID (1...) hoặc Link Google Drive</label>
+              <input type="text" id="manualDriveId" placeholder="VD: 0AxxxxPVA, 1ndLPW9grw... hoặc https://drive.google.com/drive/folders/..." required />
+              <span class="hint">Hệ thống tự nhận diện ID gốc Shared Drive (0A...) hoặc ID Thư mục con bên trong Shared Drive (1...).</span>
             </div>
             <div class="form-group">
               <label>Tên gợi nhớ</label>
               <div class="input-with-btn">
-                <input type="text" id="manualDriveName" placeholder="VD: Kho Backup NAS Pi4" required />
+                <input type="text" id="manualDriveName" placeholder="VD: Seed-AE-IT-PRO" required />
                 <button type="submit" class="btn btn-primary">Lưu</button>
               </div>
             </div>
@@ -518,6 +519,6 @@
   </div>
 
   <div id="toastContainer" class="toast-container"></div>
-  <script src="/static/app.js?v=1.4.0"></script>
+  <script src="/static/app.js?v=1.4.1"></script>
 </body>
 </html>

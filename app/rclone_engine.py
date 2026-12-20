@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import re
 import shutil
 import uuid
 from contextlib import contextmanager
@@ -38,13 +39,40 @@ async def get_rclone_version() -> Dict[str, Any]:
         return {"available": False, "version": f"Lỗi kiểm tra rclone: {exc}", "arch": ""}
 
 
+def extract_google_drive_id(raw_value: str) -> str:
+    """Tách mã ID sạch từ chuỗi người dùng nhập (hỗ trợ cả ID trực tiếp lẫn nguyên đường link URL Google Drive)."""
+    text = (raw_value or "").strip()
+    if not text:
+        return ""
+    m_folder = re.search(r"/folders/([a-zA-Z0-9_-]+)", text)
+    if m_folder:
+        return m_folder.group(1)
+    m_query = re.search(r"[?&]id=([a-zA-Z0-9_-]+)", text)
+    if m_query:
+        return m_query.group(1)
+    return text.split("?")[0].split("#")[0].strip("/")
+
+
+def is_team_drive_root_id(drive_id: str) -> bool:
+    """Phân biệt ID gốc của cả Bộ nhớ dùng chung (0A..., ~19 ký tự) với ID của 1 Thư mục cụ thể (1..., ~33 ký tự)."""
+    clean = extract_google_drive_id(drive_id)
+    return bool(clean.startswith("0A") and 15 <= len(clean) <= 25)
+
+
+def _drive_root_config_line(drive_id: str) -> str:
+    clean = extract_google_drive_id(drive_id)
+    if is_team_drive_root_id(clean):
+        return f"team_drive = {clean}"
+    return f"root_folder_id = {clean}"
+
+
 @contextmanager
 def temp_gdrive_config(
     sa_filename: str,
     shared_drive_id: Optional[str] = None,
     src_shared_drive_id: Optional[str] = None,
 ) -> Generator[Path, None, None]:
-    """Tạo file cấu hình Rclone cô lập cho từng tác vụ (hỗ trợ cả Pi -> Drive và Server-Side Drive -> Drive)."""
+    """Tạo file cấu hình Rclone cô lập cho từng tác vụ (tự nhận diện team_drive 0A... hoặc root_folder_id 1...)."""
     ensure_directories()
     sa_path = resolve_sa_file_path(sa_filename)
     if not sa_path.is_file():
@@ -60,10 +88,10 @@ def temp_gdrive_config(
         "stop_on_upload_limit = true",
         "server_side_across_configs = true",
     ]
-    if shared_drive_id:
-        lines.append(f"team_drive = {shared_drive_id.strip()}")
+    if shared_drive_id and extract_google_drive_id(shared_drive_id):
+        lines.append(_drive_root_config_line(shared_drive_id))
 
-    if src_shared_drive_id:
+    if src_shared_drive_id and extract_google_drive_id(src_shared_drive_id):
         lines.extend(
             [
                 "",
@@ -73,7 +101,7 @@ def temp_gdrive_config(
                 f"service_account_file = {sa_posix}",
                 "stop_on_upload_limit = true",
                 "server_side_across_configs = true",
-                f"team_drive = {src_shared_drive_id.strip()}",
+                _drive_root_config_line(src_shared_drive_id),
             ]
         )
 
@@ -93,10 +121,18 @@ def translate_gdrive_error(stderr_text: str) -> str:
     low = stderr_text.lower()
     if "accessnotconfigured" in low or "drive api has not been used" in low:
         return "Google Drive API chưa được bật trong Google Cloud Project của Service Account này."
-    if "file not found" in low or "teamdrive" in low and "404" in low:
-        return "Service Account chưa được thêm làm thành viên của Bộ nhớ dùng chung (Shared Drive) này."
+    if "service accounts do not have storage quota" in low:
+        return "Thư mục đích đang nằm trên My Drive cá nhân (Service Account bắt buộc phải tải lên Thư mục thuộc Bộ nhớ dùng chung / Shared Drive)."
+    if (
+        "shared drive not found" in low
+        or "directory not found" in low
+        or "file not found" in low
+        or ("teamdrive" in low and "404" in low)
+        or ("error 404:" in low and "notfound" in low)
+    ):
+        return "Service Account chưa được cấp quyền truy cập vào Bộ nhớ dùng chung / Thư mục Drive này (hoặc ID không tồn tại). Hãy chia sẻ quyền cho email SA/Google Group rồi bấm '🛡 Kiểm tra SA'."
     if "insufficientfilepermissions" in low or "insufficient permissions" in low:
-        return "Service Account thiếu quyền ghi/quản lý nội dung trên Bộ nhớ dùng chung."
+        return "Service Account thiếu quyền ghi/quản lý nội dung trên Bộ nhớ dùng chung / Thư mục này."
     if "invalid_grant" in low or "unauthorized_client" in low:
         return "Khóa Private Key của Service Account không hợp lệ hoặc đã bị thu hồi."
     if "userratelimitexceeded" in low or "upload limit" in low or "storagequotaexceeded" in low:

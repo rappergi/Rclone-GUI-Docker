@@ -24,6 +24,7 @@ Công cụ quản trị **Rclone có giao diện Web (Web GUI)** đóng gói s�
    - Nút **Copy toàn bộ Email SA** 1 chạm để dán nhanh vào Google Group hoặc danh sách thành viên của Bộ nhớ dùng chung.
 
 3. **Tối ưu chuyên sâu cho Google Shared Drive & Lập lịch Cron:**
+   - **Hỗ trợ cả ID gốc Bộ nhớ dùng chung (`0A...`) lẫn ID Thư mục con (`1...`) & Link URL:** Khi thêm thủ công, bạn có thể dán trực tiếp link `https://drive.google.com/drive/folders/...`, mã ID gốc của Shared Drive (`0A...PVA` → dùng `team_drive`), hoặc mã **ID của một Thư mục con nằm trong Shared Drive** (`1...` → tự động chuyển sang `root_folder_id`).
    - **Kiểm tra dung lượng & Trần 400.000 mục của Shared Drive:** Đếm trực tiếp tổng dung lượng và số lượng file trên từng Bộ nhớ dùng chung (`📊 Đếm file`) kèm thanh cảnh báo giới hạn 400.000 mục của Google.
    - Tích hợp tùy chọn `--tpslimit` (chống lỗi `403 Rate Limit` khi đồng bộ hàng vạn file nhỏ) và `--fast-list` (tăng tốc quét thư mục lớn).
    - Duyệt cây dữ liệu trên Raspberry Pi (`/data`) và trên Google Shared Drive nguồn để **chọn cả thư mục** hoặc **chọn từng tệp tin đơn lẻ** (kèm ô tìm kiếm lọc nhanh).

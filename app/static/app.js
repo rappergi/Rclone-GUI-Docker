@@ -745,6 +745,7 @@ async function openFolderPicker(mode) {
     }
     state.folderCurrentPath = document.getElementById("jobDestPath").value.trim();
     document.getElementById("folderModalTitle").textContent = "Chọn thư mục ĐÍCH trên Shared Drive";
+    document.getElementById("folderCurrentPathText").textContent = `DestDrive:/${state.folderCurrentPath}`;
     document.getElementById("mkdirRemoteBtn").style.display = "inline-flex";
   } else if (mode === "remote_src") {
     const srcDriveId = document.getElementById("jobSrcSharedDrive").value;
@@ -754,10 +755,12 @@ async function openFolderPicker(mode) {
     }
     state.folderCurrentPath = document.getElementById("jobRemoteSourcePath").value.trim();
     document.getElementById("folderModalTitle").textContent = "Chọn Thư mục hoặc File NGUỒN trên Shared Drive";
+    document.getElementById("folderCurrentPathText").textContent = `SourceDrive:/${state.folderCurrentPath}`;
     document.getElementById("mkdirRemoteBtn").style.display = "none";
   } else {
     state.folderCurrentPath = document.getElementById("jobSourcePath").value.trim();
     document.getElementById("folderModalTitle").textContent = "Chọn Thư mục hoặc File trên Raspberry Pi (/data)";
+    document.getElementById("folderCurrentPathText").textContent = `/data/${state.folderCurrentPath}`;
     document.getElementById("mkdirRemoteBtn").style.display = "none";
   }
   updateFolderPickerFooterUI();
@@ -1162,10 +1165,14 @@ function renderSharedDrives() {
                   </div>
                 </div>`;
             }
+            const isTeamDriveRoot = String(d.id || "").startsWith("0A") && d.id.length <= 25;
+            const kindBadge = isTeamDriveRoot
+              ? `<span class="badge badge-ready" style="margin-left:6px;">Shared Drive</span>`
+              : `<span class="badge badge-running" style="margin-left:6px;">📁 Folder ID</span>`;
             return `
           <tr>
             <td>
-              <strong>☁️ ${escapeHtml(d.name)}</strong>
+              <strong>${isTeamDriveRoot ? "☁️" : "📁"} ${escapeHtml(d.name)}</strong> ${kindBadge}
               <div class="mono hint">${escapeHtml(d.discovered_by_sa)}</div>
             </td>
             <td class="mono">${escapeHtml(d.id)}</td>

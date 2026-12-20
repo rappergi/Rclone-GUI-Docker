@@ -48,8 +48,10 @@ from app.job_runner import (
 )
 from app.rclone_engine import (
     create_remote_directory,
+    extract_google_drive_id,
     get_rclone_version,
     get_shared_drive_stats,
+    is_team_drive_root_id,
     list_remote_directories,
     scan_shared_drives,
     verify_sa_access,
@@ -500,17 +502,31 @@ async def scan_and_save_shared_drives(payload: ScanSharedDriveRequest):
 
 @app.post("/api/shared-drives/manual", dependencies=[Depends(require_auth)])
 async def add_manual_shared_drive(payload: ManualSharedDriveRequest):
+    clean_id = extract_google_drive_id(payload.id)
+    if not re.fullmatch(r"[A-Za-z0-9_-]{10,80}", clean_id):
+        raise HTTPException(
+            status_code=400,
+            detail="Mã ID hoặc đường link Google Drive không hợp lệ.",
+        )
+    kind_label = (
+        "Nhập thủ công (Shared Drive)"
+        if is_team_drive_root_id(clean_id)
+        else "Nhập thủ công (Folder ID)"
+    )
     now = utc_now_iso()
     with get_db() as conn:
         conn.execute(
             """
             INSERT INTO shared_drives (id, name, discovered_by_sa, updated_at)
-            VALUES (?, ?, 'Nhập thủ công', ?)
-            ON CONFLICT(id) DO UPDATE SET name = excluded.name, updated_at = excluded.updated_at
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                discovered_by_sa = excluded.discovered_by_sa,
+                updated_at = excluded.updated_at
             """,
-            (payload.id.strip(), payload.name.strip(), now),
+            (clean_id, payload.name.strip(), kind_label, now),
         )
-    return {"ok": True}
+    return {"ok": True, "id": clean_id, "is_team_drive": is_team_drive_root_id(clean_id)}
 
 
 @app.delete("/api/shared-drives/{drive_id}", dependencies=[Depends(require_auth)])
